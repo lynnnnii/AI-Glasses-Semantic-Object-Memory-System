@@ -65,6 +65,30 @@ python src/detection/dataset_preprocessing/validate_dataset.py --data /content/o
 
 Windows VS Code에서는 `--data`에 실제 다운로드/압축 해제 경로를 지정합니다. 파일명이나 실행 순서가 Colab `/content/` 경로를 전제로 한 **작업 이력 노트북**이므로, VS Code에서 `Run All`을 누르지 마세요. 원본 ZIP, Roboflow 다운로드 및 Drive 백업 경로를 먼저 준비해야 재실행할 수 있습니다.
 
+## 원본 데이터셋 출처 및 라이선스 (2026-12-02 확인)
+
+최종 `objects_v5`는 아래 여섯 Roboflow Universe 프로젝트의 공개 데이터를 원천으로 사용했습니다. 라이선스는 확인 당시 **프로젝트 페이지에 표시된 정보**입니다. 원본 ZIP의 개별 다운로드 버전과 제3자 이미지 권리까지 독립적으로 확인한 것은 아닙니다.
+
+| 클래스 | 원본 데이터셋 / 게시자 | 프로젝트 페이지 표시 라이선스 |
+| --- | --- | --- |
+| Smartphone | [Mobile Phone Detection — Object Detection](https://universe.roboflow.com/object-detection-kojl2/mobile-phone-detection-v84ha-mc82w/dataset/1) | CC BY 4.0 |
+| Wallet | [wallet-detection — DOTS](https://universe.roboflow.com/dots-tir8c/wallet-detection-ultrw) | CC BY 4.0 |
+| Wallet | [Wallet — cjh](https://universe.roboflow.com/cjh-f2e63/wallet-nfk4a-joinh) | Public Domain (사이트 표기) |
+| Wallet | [Wallets — Srikoushikas Workspace](https://universe.roboflow.com/srikoushikas-workspace/wallets-cskty-vubog) | Public Domain (사이트 표기) |
+| Wallet | [wallet — sdp](https://universe.roboflow.com/sdp-rymv3/wallet-oi78h) | CC BY 4.0 |
+| Wallet | [Wallet — Leonie](https://universe.roboflow.com/leonie-xwnrf/wallet-4lirl) | CC BY 4.0 |
+
+### 출처 표시 및 데이터 수정 사항
+
+- 지갑 원본 5개 통합, 스마트폰 원본 일부 샘플링
+- Segmentation Polygon 주석을 YOLO Detection Bounding Box로 변환
+- 클래스 ID를 `0: smartphone`, `1: wallet`로 정규화
+- 오라벨·중복 이미지·중복 Bounding Box 검수와 분할 간 데이터 누수 제거
+- 정제 결과: Train 10,678장 / Validation 1,052장 / Test 200장 (**총 11,930장**)
+- 데이터셋은 모델 학습에 활용하며 이미지·라벨 및 ZIP은 공개 GitHub에 재배포하지 않음
+
+**CC BY 4.0** 이용 시 원 저작자·출처·[라이선스](https://creativecommons.org/licenses/by/4.0/)를 표시하고, 수정 내용을 밝혀야 합니다. **Public Domain**은 Roboflow 게시 페이지상 표기이며, 이미지별 저작권·초상권 등 제3자 권리를 보장하지 않습니다. Kaggle 비공개 데이터셋으로 복사하더라도 원본 이용조건과 플랫폼 약관을 확인합니다.
+
 ## 유의사항
 
 - **원본/정제 이미지, 라벨, ZIP, pHash 검수 CSV는 GitHub에 커밋하지 않습니다.** 데이터 출처별 이용약관·재배포/학습 허용 여부를 별도 확인해야 합니다.
