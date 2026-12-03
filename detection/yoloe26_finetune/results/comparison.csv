@@ -1,0 +1,5 @@
+model,mAP50,Precision,Recall,gpu_ms_per_img,cpu_ms_per_img
+YOLOE-26n zero-shot,0.289,0.384,0.171,6.242,
+YOLOE-26s zero-shot,0.531,0.569,0.313,11.139,
+yoloe26n_full,0.512,0.461,0.498,3.348,50.8
+yoloe26s_full,0.384,0.258,0.42,7.99,142.3

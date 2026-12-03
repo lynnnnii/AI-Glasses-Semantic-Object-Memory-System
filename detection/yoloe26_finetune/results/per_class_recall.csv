@@ -1,0 +1,5 @@
+,zero-shot n,zero-shot s,yoloe26n_full,yoloe26s_full
+smartphone,0.405,0.81,0.714,0.595
+earbuds_case,0.111,0.111,0.778,0.667
+wallet,0.167,0.333,0.0,0.0
+umbrella,0.0,0.0,0.5,0.417

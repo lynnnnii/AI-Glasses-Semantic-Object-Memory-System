@@ -1,0 +1,9 @@
+model,test_set,mAP50,Precision,Recall,AP50_smartphone,AP50_wallet,R_smartphone,R_wallet,gpu_ms_per_img,train_env
+yolo26n_ego_pw,EgoObjects val,0.26,0.533,0.281,0.298,0.223,0.41,0.153,2.677,Colab T4
+yolo26n_ego_pw,AI안경 Test,0.192,0.5,0.179,0.232,0.152,0.19,0.167,2.802,Colab T4
+yolo26s_ego_pw,EgoObjects val,0.334,0.571,0.328,0.458,0.21,0.505,0.15,6.301,Colab T4
+yolo26s_ego_pw,AI안경 Test,0.169,0.35,0.083,0.295,0.044,0.167,0.0,6.705,Colab T4
+yoloe26n_ego_pw,EgoObjects val,0.266,0.456,0.243,0.479,0.052,0.463,0.023,3.399,Kaggle T4
+yoloe26n_ego_pw,AI안경 Test,0.09,0.111,0.167,0.051,0.129,0.0,0.333,5.075,Kaggle T4
+yoloe26s_ego_pw,EgoObjects val,0.27,0.493,0.272,0.242,0.299,0.229,0.316,8.671,Kaggle T4
+yoloe26s_ego_pw,AI안경 Test,0.057,0.25,0.083,0.11,0.004,0.167,0.0,9.527,Kaggle T4
