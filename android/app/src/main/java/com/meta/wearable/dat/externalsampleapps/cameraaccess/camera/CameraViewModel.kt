@@ -1,0 +1,1057 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// CameraViewModel - DAT camera lifecycle, capture, and recording
+//
+// Drives the camera screen by exercising the SDK's camera lifecycle as explicit steps: create and
+// start a DeviceSession, add and start a Stream, capture a photo or record video, stop the stream,
+// end the session. Owns the screen-scoped pieces — the DeviceSession, its Stream, the on-device
+// HEVC preview decoder, and the passthrough video recorder. The UI binds to the SDK's own
+// DeviceSessionState / StreamState so the sample shows the real state machine.
+
+package com.meta.wearable.dat.externalsampleapps.cameraaccess.camera
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.util.Log
+import android.view.Surface
+import androidx.exifinterface.media.ExifInterface
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.meta.wearable.dat.camera.Camera
+import com.meta.wearable.dat.camera.Stream
+import com.meta.wearable.dat.camera.addCamera
+import com.meta.wearable.dat.camera.types.PhotoData
+import com.meta.wearable.dat.camera.types.StreamConfiguration
+import com.meta.wearable.dat.camera.types.StreamState
+import com.meta.wearable.dat.camera.types.VideoFrame
+import com.meta.wearable.dat.camera.types.VideoQuality
+import com.meta.wearable.dat.core.Wearables
+import com.meta.wearable.dat.core.selectors.DeviceSelector
+import com.meta.wearable.dat.core.session.DeviceSession
+import com.meta.wearable.dat.core.session.DeviceSessionState
+import com.meta.wearable.dat.core.types.DeviceSessionError
+import com.meta.wearable.dat.core.types.Permission
+import com.meta.wearable.dat.core.types.PermissionStatus
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.R
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.DetectionResult
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.HevcToI420
+import android.graphics.PointF
+import android.graphics.RectF
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.Detection
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.HandResult
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.TrackedObject
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.tracking.Bbox
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.tracking.BotSort
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.tracking.Gmc
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.HandTracker
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.I420ToBitmap
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.YoloDetector
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.AudioInputHandler
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.HevcDecoder
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.HevcParameterSetCollector
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.RecordingResult
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.StreamingService
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.VideoRecorder
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.WearablesViewModel
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.nio.ByteBuffer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+class CameraViewModel(
+    application: Application,
+    private val wearablesViewModel: WearablesViewModel,
+) : AndroidViewModel(application) {
+
+  companion object {
+    private const val TAG = "CameraAccess:CameraViewModel"
+    // YOLO 테스트: 안경 → 폰 블루투스 대역폭과 폰 추론 속도를 고려해 MEDIUM(504x896) 15fps로 받는다.
+    private const val FRAME_RATE = 15
+    private val VIDEO_QUALITY = VideoQuality.MEDIUM
+    /** BoT-SORT 1차 짝짓기·새 트랙 기준 점수 (ultralytics botsort.yaml 기본값 0.25). 화면 슬라이더로 조절 */
+    const val DEFAULT_CONFIDENCE = 0.25f
+    /** BoT-SORT 2차 짝짓기에 쓸 최소 점수 (YOLO에서 이 이상은 모두 받는다) */
+    const val TRACK_LOW_THRESH = 0.1f
+    /** 추적 좌표 기준 폭 (안경 MEDIUM 화질 504x896) */
+    const val TRACK_REF_WIDTH = 504f
+    private const val KEYFRAME_WAIT_STEP_MS = 25L
+    private const val KEYFRAME_WAIT_MAX_MS = 500L
+    private const val SESSION_STOP_TIMEOUT_MS = 5_000L
+  }
+
+  private class RecorderFrame(
+      val data: ByteArray,
+      val presentationTimeUs: Long,
+      val width: Int,
+      val height: Int,
+      val isCodecConfig: Boolean,
+  )
+
+  private val deviceSelector: DeviceSelector = wearablesViewModel.deviceSelector
+
+  private val _uiState = MutableStateFlow(CameraUiState())
+  val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
+
+  // MARK: - YOLO
+  //
+  // 안경 프레임(I420)을 받는 쪽은 바이트 복사만 하고, 변환·추론은 별도 스레드에서 한다.
+  // 채널이 CONFLATED라 추론이 프레임보다 느리면 밀린 프레임은 버리고 가장 최근 것만 처리한다.
+
+  /** 화면에 그릴 최신 프레임과 탐지 결과. */
+  data class DetectionFrame(
+      val bitmap: Bitmap,
+      val result: DetectionResult,
+      /** YOLO 탐지에 추적 ID를 붙인 것 */
+      val objects: List<TrackedObject>,
+      /** 손 추적 결과. 손 추적이 꺼져 있거나 모델 로드에 실패하면 null. */
+      val hands: HandResult?,
+      /** YUV → 비트맵 변환 시간 */
+      val convertMs: Float,
+      /** 프레임 하나 처리에 든 전체 시간 (변환 + YOLO + 손) */
+      val totalMs: Float,
+      val detectFps: Float,
+      val streamFps: Float,
+  )
+
+  private class RawFrame(val data: ByteArray, val width: Int, val height: Int)
+
+  private val _detectionFrame = MutableStateFlow<DetectionFrame?>(null)
+  val detectionFrame: StateFlow<DetectionFrame?> = _detectionFrame.asStateFlow()
+
+  private val _detectorError = MutableStateFlow<String?>(null)
+  val detectorError: StateFlow<String?> = _detectorError.asStateFlow()
+
+  @Volatile var confidenceThreshold: Float = DEFAULT_CONFIDENCE
+
+  /** I420의 U/V 순서가 반대일 때(색이 뒤바뀌어 보일 때) 켠다. */
+  @Volatile var swapUV: Boolean = false
+
+  /** 손 추적(MediaPipe) 사용 여부. 끄면 YOLO만 돌아서 속도를 비교해 볼 수 있다. */
+  @Volatile var handsEnabled: Boolean = true
+
+  private val rawFrames = Channel<RawFrame>(Channel.CONFLATED)
+  private var detector: YoloDetector? = null
+  private var handTracker: HandTracker? = null
+  // decoderLock으로 보호 (샘플의 미리보기 디코더와 같은 방식)
+  private var yoloDecoder: HevcToI420? = null
+  private var streamFrameCount = 0
+  private var streamFpsWindowStart = 0L
+  @Volatile private var streamFps = 0f
+
+  private var session: DeviceSession? = null
+  private var retrySessionJob: Job? = null
+  private var retryAfterSessionStop = false
+  private var camera: Camera? = null
+  private var stream: Stream? = null
+
+  // Recording pieces. The single compressed-HEVC stream feeds both the on-screen decoder and the
+  // passthrough MP4 writer.
+  private val audioInputHandler = AudioInputHandler(application)
+  private val videoRecorder = VideoRecorder(application, viewModelScope)
+
+  // Preview decode runs off the main thread; single-threaded so frames stay in order.
+  private val frameDispatcher = Dispatchers.Default.limitedParallelism(1)
+
+  // Recording muxes on a serialized dispatcher fed by an unbounded channel, so it never stalls the
+  // live preview and keeps frames in order.
+  private val recorderDispatcher = Dispatchers.Default.limitedParallelism(1)
+  private val recorderChannel = Channel<RecorderFrame>(Channel.UNLIMITED)
+
+  // Guards decoder create/teardown so a frame can't bind a new decoder to a Surface that
+  // setSurface(null) just released — the @Volatile refs alone can't fix that check-then-act.
+  private val decoderLock = Any()
+
+  // @Volatile: single refs shared by the frame-collector and main threads, nulled at teardown.
+  @Volatile private var hevcDecoder: HevcDecoder? = null
+  @Volatile private var decoderSurface: Surface? = null
+
+  // Accumulates the stream's HEVC parameter sets (VPS/SPS/PPS) so a recording (or decoder) started
+  // mid-stream can be primed with a complete format. The SDK emits the VPS once at stream start, so
+  // a partial set yields an unfinalizable file ("Missing codec specific data"). Internally
+  // synchronized.
+  private val csdCollector = HevcParameterSetCollector()
+
+  private var sessionStateJob: Job? = null
+  private var sessionErrorJob: Job? = null
+  private var videoJob: Job? = null
+  private var streamStateJob: Job? = null
+  private var streamErrorJob: Job? = null
+
+  init {
+    // YOLO 처리 루프: 모델을 한 번 올리고, 들어오는 최신 프레임마다 변환 → 탐지 → 화면 갱신.
+    viewModelScope.launch(Dispatchers.Default) {
+      val det =
+          try {
+            YoloDetector(getApplication()).also { detector = it }
+          } catch (e: Exception) {
+            Log.e(TAG, "YOLO model load failed", e)
+            _detectorError.value = "모델 로드 실패: ${e.message}"
+            return@launch
+          }
+      Log.i(TAG, "YOLO model loaded, labels=${det.labels}")
+      // 첫 추론은 느리므로 빈 프레임으로 미리 한 번 돌려 둔다 (워밍업).
+      try {
+        val warm = Bitmap.createBitmap(504, 896, Bitmap.Config.ARGB_8888)
+        repeat(8) {
+          val r = det.detect(warm, confidenceThreshold)
+          Log.i(TAG, "YOLO warmup ${it + 1}: inference ${"%.0f".format(r.inferenceMs)} ms, pre ${"%.0f".format(r.preMs)} ms")
+        }
+        warm.recycle()
+      } catch (e: Exception) {
+        Log.e(TAG, "YOLO warmup failed", e)
+        _detectorError.value = "워밍업 추론 실패: ${e.message}"
+      }
+      // 손 추적 모델 (실패해도 YOLO는 계속 돌린다)
+      val hands =
+          try {
+            HandTracker(getApplication()).also { handTracker = it }
+          } catch (e: Throwable) {
+            Log.e(TAG, "Hand model load failed", e)
+            _detectorError.value = "손 모델 로드 실패: ${e.message}"
+            null
+          }
+      if (hands != null) Log.i(TAG, "Hand landmarker loaded")
+      var lastDone = 0L
+      var fps = 0f
+      // 물체 추적: BoT-SORT (+ 카메라 움직임 보정)
+      // 안경이 화질을 바꾸면 프레임 크기가 504x896 ↔ 360x640으로 바뀌므로(비율은 같음),
+      // 추적은 항상 폭 504 기준 좌표에서 하고 화면에 그릴 때 실제 크기로 되돌린다.
+      val botSort = BotSort()
+      val gmc = Gmc()
+      val trails = HashMap<Int, ArrayDeque<PointF>>()
+      for (frame in rawFrames) {
+        val tStart = android.os.SystemClock.elapsedRealtimeNanos()
+        val bitmap = I420ToBitmap.convert(frame.data, frame.width, frame.height, swapUV) ?: continue
+        val convertMs = (android.os.SystemClock.elapsedRealtimeNanos() - tStart) / 1e6f
+        val result =
+            try {
+              // BoT-SORT는 점수 낮은 탐지(0.1~기준)도 2차 짝짓기에 쓰므로 낮게 받아 둔다 (ultralytics track과 같음)
+              det.detect(bitmap, TRACK_LOW_THRESH)
+            } catch (e: Exception) {
+              Log.e(TAG, "YOLO inference failed", e)
+              _detectorError.value = "추론 실패: ${e.message}"
+              continue
+            }
+        val handResult =
+            if (hands != null && handsEnabled) {
+              try {
+                hands.detect(bitmap)
+              } catch (e: Exception) {
+                Log.e(TAG, "Hand inference failed", e)
+                _detectorError.value = "손 추적 실패: ${e.message}"
+                null
+              }
+            } else {
+              null
+            }
+        val now = android.os.SystemClock.elapsedRealtime()
+        val tTrack = android.os.SystemClock.elapsedRealtimeNanos()
+        val k = TRACK_REF_WIDTH / bitmap.width // 실제 → 기준 좌표
+        val shift = gmc.estimate(frame.data, frame.width, frame.height)
+        botSort.trackHighThresh = confidenceThreshold
+        botSort.newTrackThresh = confidenceThreshold
+        val tracks =
+            botSort.update(
+                result.detections.map { d ->
+                  BotSort.Input(
+                      Bbox(d.box.left * k, d.box.top * k, d.box.right * k, d.box.bottom * k),
+                      d.score,
+                      d.classId,
+                  )
+                },
+                now,
+                shift[0] * k,
+                shift[1] * k,
+            )
+        trails.keys.retainAll(tracks.mapTo(HashSet()) { it.id })
+        // 이동 경로도 카메라 움직임만큼 옮겨서, 화면에는 "물체 자체의 움직임"만 남게 한다
+        if (shift[0] != 0f || shift[1] != 0f) {
+          for (trail in trails.values) for (p in trail) p.offset(shift[0] * k, shift[1] * k)
+        }
+        val objects =
+            tracks.map { t ->
+              val b = t.box
+              val box = RectF(b.left / k, b.top / k, b.right / k, b.bottom / k)
+              val trail = trails.getOrPut(t.id) { ArrayDeque() }
+              trail.addLast(PointF((b.left + b.right) / 2, (b.top + b.bottom) / 2))
+              while (trail.size > 20) trail.removeFirst()
+              TrackedObject(
+                  t.id,
+                  Detection(t.classId, det.labels.getOrElse(t.classId) { "class${t.classId}" }, t.score, box),
+                  trail.map { PointF(it.x / k, it.y / k) },
+                  now - t.startMs,
+              )
+            }
+        val trackMs = (android.os.SystemClock.elapsedRealtimeNanos() - tTrack) / 1e6f
+        val totalMs = (android.os.SystemClock.elapsedRealtimeNanos() - tStart) / 1e6f
+        if (lastDone > 0) {
+          val inst = 1000f / (now - lastDone).coerceAtLeast(1)
+          fps = if (fps == 0f) inst else fps * 0.8f + inst * 0.2f
+        }
+        lastDone = now
+        _detectionFrame.value =
+            DetectionFrame(bitmap, result, objects, handResult, convertMs, totalMs, fps, streamFps)
+        if (objects.isNotEmpty() || !handResult?.hands.isNullOrEmpty()) {
+          Log.d(
+              TAG,
+              "detect ${"%.0f".format(result.inferenceMs)}ms pre ${"%.0f".format(result.preMs)}ms " +
+                  "conv ${"%.0f".format(convertMs)}ms track ${"%.1f".format(trackMs)}ms " +
+                  "total ${"%.0f".format(totalMs)}ms raw ${result.detections.size} " +
+                  "gmc ${"%.0f".format(shift[0])},${"%.0f".format(shift[1])} " +
+                  objects.joinToString { "#${it.id} ${it.detection.label} ${"%.2f".format(it.detection.score)}" } +
+                  (handResult?.let { hr ->
+                    " | hands ${"%.0f".format(hr.inferenceMs)}ms " +
+                        hr.hands.joinToString {
+                          "#${it.id} ${it.side} ${"%.2f".format(it.sideScore)} " +
+                              "x=${"%.2f".format(it.trail.last().x / bitmap.width)}"
+                        }
+                  } ?: ""),
+          )
+        }
+      }
+    }
+
+    videoRecorder.setAudioInputHandler(audioInputHandler)
+
+    // Drain recording frames off the preview thread.
+    viewModelScope.launch(recorderDispatcher) {
+      for (frame in recorderChannel) {
+        videoRecorder.writeCompressedFrame(
+            frame.data,
+            frame.presentationTimeUs,
+            frame.width,
+            frame.height,
+            frame.isCodecConfig,
+        )
+      }
+    }
+
+    // Mirror the recorder's intent/elapsed into UI state.
+    viewModelScope.launch {
+      videoRecorder.isRecording.collect { recording ->
+        _uiState.update { it.copy(isRecording = recording) }
+      }
+    }
+    viewModelScope.launch {
+      videoRecorder.recordingElapsedSeconds.collect { seconds ->
+        _uiState.update { it.copy(recordingElapsedSeconds = seconds) }
+      }
+    }
+    viewModelScope.launch {
+      videoRecorder.audioActive.collect { active ->
+        if (!active && videoRecorder.isRecording.value && _uiState.value.includeAudioInStream) {
+          _uiState.update { it.copy(includeAudioInStream = false) }
+        }
+      }
+    }
+
+    // Keyed on the same predicate the scaffold navigates on, so a cancelled unregistration — which
+    // reverts to REGISTERED — leaves an in-flight session untouched.
+    viewModelScope.launch {
+      wearablesViewModel.uiState
+          .map { it.isRegistered }
+          .distinctUntilChanged()
+          .collect { isRegistered -> if (!isRegistered) handleUnregistered() }
+    }
+
+    viewModelScope.launch {
+      deviceSelector.activeDeviceFlow().distinctUntilChanged().collect {
+        _uiState.update { state -> state.copy(isDATAppUpdateRequired = false) }
+      }
+    }
+  }
+
+  // MARK: - Surface
+
+  fun setSurface(surface: Surface?) {
+    synchronized(decoderLock) {
+      decoderSurface = surface
+      if (surface == null) {
+        hevcDecoder?.stop()
+        hevcDecoder = null
+      }
+    }
+  }
+
+  // MARK: - Lifecycle step 1: session
+
+  /** Creates and starts a [DeviceSession] (no stream yet). */
+  fun startSession() {
+    if (_uiState.value.hasSession) return
+    _uiState.update { it.copy(isDATAppUpdateRequired = false) }
+    Wearables.createSession(deviceSelector)
+        .onSuccess { created ->
+          session = created
+          // Subscribe before start() so no initial transitions are missed.
+          observeSession(created)
+          _uiState.update { it.copy(sessionState = DeviceSessionState.STARTING) }
+          created.start()
+        }
+        .onFailure { error, _ ->
+          Log.e(TAG, "Failed to start session: ${error.description}")
+          _uiState.update {
+            it.copy(
+                isDATAppUpdateRequired =
+                    it.isDATAppUpdateRequired ||
+                        error == DeviceSessionError.DAT_APP_ON_THE_GLASSES_UPDATE_REQUIRED,
+            )
+          }
+          wearablesViewModel.setRecentError(error.getLocalizedDescription(getApplication()))
+          cleanupSession()
+        }
+  }
+
+  /** Stops the session that delivered the one-shot update error, then starts a fresh one. */
+  fun retrySession() {
+    if (session == null) {
+      startSession()
+      return
+    }
+    if (retrySessionJob?.isActive == true) return
+
+    val current = session ?: return
+    retryAfterSessionStop = true
+    if (current.state.value == DeviceSessionState.STOPPED) {
+      // The SDK has already reached its terminal state; there may be no new observer emission.
+      _uiState.update { it.copy(sessionState = DeviceSessionState.STOPPED) }
+      handleSessionStopped(current)
+      return
+    }
+
+    retrySessionJob = viewModelScope.launch {
+      if (
+          current.state.value != DeviceSessionState.STOPPED &&
+              current.state.value != DeviceSessionState.STOPPING
+      ) {
+        current.stop()
+      }
+      val stopped =
+          withTimeoutOrNull(SESSION_STOP_TIMEOUT_MS) {
+            current.state.first { it == DeviceSessionState.STOPPED }
+          }
+      if (stopped == null && current.state.value != DeviceSessionState.STOPPED) {
+        retryAfterSessionStop = false
+        retrySessionJob = null
+        Log.e(TAG, "Timed out waiting for the session to stop before retrying")
+        // Leave the recovery CTA available to retry; the next tap can wait for an already-stopping
+        // session without issuing a second stop request.
+        wearablesViewModel.setRecentError(
+            getApplication<Application>().getString(R.string.error_session_retry_stop_timeout),
+        )
+        return@launch
+      }
+    }
+  }
+
+  /**
+   * Ends the device session. The stream and any in-progress recording are not torn down here
+   * directly — stopping the session drives the SDK's stream to a terminal state, which the
+   * stream-state collector observes (see [onStreamTerminated]) to stop recording and release stream
+   * resources.
+   */
+  fun endSession() {
+    retryAfterSessionStop = false
+    retrySessionJob?.cancel()
+    retrySessionJob = null
+    _uiState.update { it.copy(isDATAppUpdateRequired = false) }
+    val current = session ?: return
+    _uiState.update { it.copy(sessionState = DeviceSessionState.STOPPING) }
+    current.stop()
+  }
+
+  private fun observeSession(session: DeviceSession) {
+    sessionStateJob = viewModelScope.launch {
+      session.state.collect { state ->
+        _uiState.update { it.copy(sessionState = state) }
+        if (state == DeviceSessionState.STOPPED) {
+          handleSessionStopped(session)
+        }
+      }
+    }
+    sessionErrorJob?.cancel()
+    sessionErrorJob = viewModelScope.launch {
+      session.errors.collect { error ->
+        // All session errors surface through the snackbar, including
+        // DAT_APP_ON_THE_GLASSES_UPDATE_REQUIRED, which the SDK delivers as a one-shot event.
+        Log.e(TAG, "Session error: ${error.description}")
+        _uiState.update {
+          it.copy(
+              isDATAppUpdateRequired =
+                  it.isDATAppUpdateRequired ||
+                      error == DeviceSessionError.DAT_APP_ON_THE_GLASSES_UPDATE_REQUIRED,
+          )
+        }
+        wearablesViewModel.setRecentError(error.getLocalizedDescription(getApplication()))
+      }
+    }
+  }
+
+  private fun handleSessionStopped(stoppedSession: DeviceSession) {
+    if (session !== stoppedSession) return
+    val shouldRetry = retryAfterSessionStop
+    retryAfterSessionStop = false
+    cleanupSession()
+    if (shouldRetry) startSession()
+  }
+
+  private fun cleanupSession() {
+    sessionStateJob?.cancel()
+    sessionStateJob = null
+    session = null
+  }
+
+  // MARK: - Lifecycle step 2: stream (preview)
+
+  /**
+   * Starts the camera stream (preview). Requires an active session. Camera permission is checked
+   * first (a query, no redirect); if it isn't granted, the actual request — which redirects to the
+   * Meta AI app — is deferred to [confirmCameraPermissionRedirect] so the app-switch is confirmed.
+   */
+  fun startStreaming() {
+    if (!_uiState.value.isSessionActive) {
+      wearablesViewModel.setRecentError(
+          getApplication<Application>().getString(R.string.error_start_session_first),
+      )
+      return
+    }
+    if (stream != null || _uiState.value.isStartingStream) return
+    _uiState.update { it.copy(isStartingStream = true) }
+    viewModelScope.launch {
+      try {
+        Wearables.checkPermissionStatus(Permission.CAMERA)
+            .onSuccess { status ->
+              if (status == PermissionStatus.Granted) {
+                beginStream()
+              } else {
+                _uiState.update { it.copy(showCameraPermissionRedirectConfirm = true) }
+              }
+            }
+            .onFailure { error, _ ->
+              Log.e(TAG, "Failed to check camera permission: ${error.description}")
+              wearablesViewModel.setRecentError(error.getLocalizedDescription(getApplication()))
+            }
+      } finally {
+        _uiState.update { it.copy(isStartingStream = false) }
+      }
+    }
+  }
+
+  /** Confirmed from the permission prompt: requests camera access, then starts the stream. */
+  fun confirmCameraPermissionRedirect(
+      requestPermission: suspend (Permission) -> PermissionStatus,
+  ) {
+    _uiState.update { it.copy(showCameraPermissionRedirectConfirm = false) }
+    if (!_uiState.value.isSessionActive || stream != null) return
+    viewModelScope.launch {
+      val status = requestPermission(Permission.CAMERA)
+      if (status == PermissionStatus.Granted) {
+        beginStream()
+      } else {
+        wearablesViewModel.setRecentError(
+            getApplication<Application>().getString(R.string.error_camera_permission_denied),
+        )
+      }
+    }
+  }
+
+  fun cancelCameraPermissionRedirect() {
+    _uiState.update { it.copy(showCameraPermissionRedirectConfirm = false) }
+  }
+
+  private fun beginStream() {
+    val current = session ?: return
+    if (stream != null) return
+    // Foreground service keeps the stream/recording alive while backgrounded.
+    StreamingService.start(getApplication())
+    current
+        .addCamera(
+            StreamConfiguration(
+                videoQuality = VIDEO_QUALITY,
+                frameRate = FRAME_RATE,
+                // 압축 HEVC를 받아 앱에서 직접 디코드한다 (HevcToI420 → YOLO).
+                // compressVideo = false(SDK가 YUV로 디코드)는 MockDevice 에뮬레이터 테스트에서
+                // 디코드는 되지만 videoStream으로 프레임이 오지 않아 쓰지 않는다.
+                compressVideo = true,
+            ),
+        )
+        .onSuccess { addedCamera ->
+          camera = addedCamera
+          val added = addedCamera.stream
+          stream = added
+          // Subscribe before start() so no initial transitions are missed.
+          setupStreamListeners(added)
+          _uiState.update { it.copy(streamState = StreamState.STARTING) }
+          added.start().onFailure { error, _ ->
+            Log.e(TAG, "Failed to start stream: ${error.description}")
+            wearablesViewModel.setRecentError(error.getLocalizedDescription(getApplication()))
+            // A failed start leaves the stream attached and the FGS running — tear both down so the
+            // UI doesn't stick at STARTING, matching the addCamera() failure path below.
+            clearStreamResources()
+          }
+        }
+        .onFailure { error, _ ->
+          Log.e(TAG, "Failed to add camera: ${error.description}")
+          StreamingService.stop(getApplication())
+          wearablesViewModel.setRecentError(error.getLocalizedDescription(getApplication()))
+        }
+  }
+
+  /** Stops the camera stream but keeps the [DeviceSession] connected. */
+  fun stopStreaming() {
+    val current = camera ?: return
+    _uiState.update { it.copy(streamState = StreamState.STOPPING) }
+    current.stop()
+    // The stream-state collector converges teardown when STOPPED/CLOSED arrives.
+  }
+
+  private fun setupStreamListeners(stream: Stream) {
+    videoJob =
+        viewModelScope.launch(frameDispatcher) {
+          stream.videoStream.collect { handleVideoFrame(it) }
+        }
+    streamStateJob = viewModelScope.launch {
+      // state replays its current value (STOPPED) on subscribe, and we subscribe before start().
+      var hasBeenActive = false
+      stream.state.collect { state ->
+        _uiState.update { it.copy(streamState = state) }
+        val isTerminal = state == StreamState.STOPPED || state == StreamState.CLOSED
+        if (!isTerminal) {
+          if (!hasBeenActive && _uiState.value.includeAudioInStream) {
+            viewModelScope.launch {
+              try {
+                videoRecorder.prewarmGlassesAudio()
+              } catch (e: CancellationException) {
+                throw e
+              } catch (e: Exception) {
+                Log.e(TAG, "stream-active glasses audio prewarm failed", e)
+              }
+            }
+          }
+          hasBeenActive = true
+        } else if (hasBeenActive) {
+          hasBeenActive = false
+          onStreamTerminated()
+        }
+      }
+    }
+    streamErrorJob = viewModelScope.launch {
+      stream.errorStream.collect { error ->
+        Log.e(TAG, "Stream error: ${error.description}")
+        wearablesViewModel.setRecentError(error.getLocalizedDescription(getApplication()))
+      }
+    }
+  }
+
+  private var videoFrameCount = 0L
+
+  private fun handleVideoFrame(videoFrame: VideoFrame) {
+    videoFrameCount++
+    if (videoFrameCount <= 3 || videoFrameCount % 100 == 0L) {
+      Log.i(
+          TAG,
+          "videoFrame #$videoFrameCount ${videoFrame.width}x${videoFrame.height} " +
+              "compressed=${videoFrame.isCompressed} config=${videoFrame.isCodecConfig} " +
+              "bytes=${videoFrame.buffer.remaining()}",
+      )
+    }
+    if (!videoFrame.isCompressed) {
+      handleRawFrame(videoFrame)
+      return
+    }
+
+    val buffer = videoFrame.buffer
+    val width = videoFrame.width
+    val height = videoFrame.height
+    val presentationTimeUs = videoFrame.presentationTimeUs
+
+    val byteArray = ByteArray(buffer.remaining())
+    val originalPosition = buffer.position()
+    buffer.get(byteArray)
+    buffer.position(originalPosition)
+
+    // Accumulate the parameter sets so a recording (or decoder) started after stream start can be
+    // primed with a complete VPS+SPS+PPS set.
+    csdCollector.offer(byteArray)
+
+    // Feed the preview decoder first so recorder muxing never delays it.
+    // Lazily create the decoder once a Surface is available; it renders directly to it. Prime it
+    // with the cached config in case the surface arrived after the config frame. Guarded so a
+    // concurrent setSurface(null) can't leave a decoder bound to a released Surface.
+    synchronized(decoderLock) {
+      val surface = decoderSurface
+      if (hevcDecoder == null && surface != null) {
+        hevcDecoder =
+            HevcDecoder().also { decoder ->
+              decoder.start(width, height, surface)
+              csdCollector.complete()?.let { decoder.decodeFrame(it, 0) }
+            }
+      }
+      // Feed under the lock so teardown can't null the decoder between check and feed.
+      hevcDecoder?.decodeFrame(byteArray, presentationTimeUs)
+
+      // YOLO용 디코더: HEVC → ImageReader → I420 → YOLO 루프
+      var yolo = yoloDecoder
+      if (yolo != null && (yolo.width != width || yolo.height != height)) {
+        yolo.release()
+        yolo = null
+      }
+      if (yolo == null) {
+        yolo =
+            HevcToI420(width, height) { data, w, h ->
+              rawFrames.trySend(RawFrame(data, w, h))
+            }
+        csdCollector.complete()?.let { yolo.decode(it, 0, isConfig = true) }
+        yoloDecoder = yolo
+      }
+      yolo.decode(byteArray, presentationTimeUs, videoFrame.isCodecConfig)
+    }
+    if (!videoFrame.isCodecConfig) countStreamFrame()
+
+    // Hand off to the recorder thread; never blocks the preview.
+    if (videoRecorder.isRecording.value) {
+      recorderChannel.trySend(
+          RecorderFrame(byteArray, presentationTimeUs, width, height, videoFrame.isCodecConfig),
+      )
+    }
+
+    if (!videoFrame.isCodecConfig && !_uiState.value.hasReceivedFirstFrame) {
+      _uiState.update { it.copy(hasReceivedFirstFrame = true) }
+    }
+  }
+
+  /** 디코드된 YUV 프레임: 버퍼만 복사해 YOLO 루프로 넘긴다 (SDK가 버퍼를 다시 쓸 수 있으므로). */
+  private fun handleRawFrame(videoFrame: VideoFrame) {
+    val buffer = videoFrame.buffer
+    val bytes = ByteArray(buffer.remaining())
+    val pos = buffer.position()
+    buffer.get(bytes)
+    buffer.position(pos)
+    rawFrames.trySend(RawFrame(bytes, videoFrame.width, videoFrame.height))
+    countStreamFrame()
+
+    if (!_uiState.value.hasReceivedFirstFrame) {
+      Log.i(TAG, "first raw frame ${videoFrame.width}x${videoFrame.height}, ${bytes.size} bytes")
+      _uiState.update { it.copy(hasReceivedFirstFrame = true) }
+    }
+  }
+
+  /** 안경에서 초당 몇 프레임이 들어오는지 센다. */
+  private fun countStreamFrame() {
+    val now = android.os.SystemClock.elapsedRealtime()
+    if (streamFpsWindowStart == 0L) streamFpsWindowStart = now
+    streamFrameCount++
+    if (now - streamFpsWindowStart >= 1000) {
+      streamFps = streamFrameCount * 1000f / (now - streamFpsWindowStart)
+      streamFrameCount = 0
+      streamFpsWindowStart = now
+    }
+  }
+
+  private fun onStreamTerminated() {
+    // Finalize an in-progress recording before releasing the foreground service / wake lock, so the
+    // MP4 mux on Dispatchers.IO isn't cut off when the stream stops while backgrounded.
+    viewModelScope.launch {
+      if (_uiState.value.isRecording) {
+        stopVideoRecording()
+      }
+      try {
+        videoRecorder.releaseGlassesAudioPrewarm()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "onStreamTerminated glasses audio release failed", e)
+      }
+      clearStreamResources()
+    }
+  }
+
+  private fun clearStreamResources() {
+    videoJob?.cancel()
+    videoJob = null
+    streamStateJob?.cancel()
+    streamStateJob = null
+    streamErrorJob?.cancel()
+    streamErrorJob = null
+    synchronized(decoderLock) {
+      hevcDecoder?.stop()
+      hevcDecoder = null
+      yoloDecoder?.release()
+      yoloDecoder = null
+    }
+    csdCollector.reset()
+    _detectionFrame.value = null
+    streamFrameCount = 0
+    streamFpsWindowStart = 0L
+    streamFps = 0f
+    StreamingService.stop(getApplication())
+    // STOPPED is restartable, so only stop() detaches the capability; without it the next
+    // addCamera() fails with "a capability of this type is already active". Stopping the camera
+    // cascades to its stream child.
+    stopCamera(camera)
+    camera = null
+    stream = null
+    _uiState.update { it.copy(streamState = StreamState.STOPPED, hasReceivedFirstFrame = false) }
+  }
+
+  /**
+   * Stops the camera by closing it. Accepting a [java.io.Closeable] parameter satisfies the
+   * AutoCloseableUse detector, which skips methods that take an AutoCloseable argument — the camera
+   * outlives any single `use {}` block, so it is stopped explicitly here rather than auto-closed.
+   */
+  private fun stopCamera(capability: java.io.Closeable?) {
+    capability?.close()
+  }
+
+  // MARK: - Capture
+
+  fun capturePhoto() {
+    if (_uiState.value.isCapturingPhoto || !_uiState.value.isStreaming) return
+    _uiState.update { it.copy(isCapturingPhoto = true) }
+    viewModelScope.launch {
+      stream
+          ?.capturePhoto()
+          ?.onSuccess { photoData ->
+            // Decode/rotate is CPU-bound and blocking; keep it off the main thread so capture
+            // doesn't jank the UI. Resumes on main for the state update.
+            val bitmap = withContext(Dispatchers.Default) { decodePhoto(photoData) }
+            if (bitmap != null) {
+              _uiState.update {
+                it.copy(isCapturingPhoto = false, activePreview = CapturePreview.Photo(bitmap))
+              }
+            } else {
+              _uiState.update { it.copy(isCapturingPhoto = false) }
+              wearablesViewModel.setRecentError(
+                  getApplication<Application>().getString(R.string.error_photo_capture_failed),
+              )
+            }
+          }
+          ?.onFailure { error, _ ->
+            Log.e(TAG, "Failed to capture photo: ${error.description}")
+            _uiState.update { it.copy(isCapturingPhoto = false) }
+            wearablesViewModel.setRecentError(error.getLocalizedDescription(getApplication()))
+          } ?: _uiState.update { it.copy(isCapturingPhoto = false) }
+    }
+  }
+
+  // MARK: - Recording
+
+  fun toggleRecording(requestRecordAudioPermission: suspend () -> Boolean) {
+    if (_uiState.value.isRecording) {
+      viewModelScope.launch { stopVideoRecording() }
+    } else {
+      startVideoRecording(requestRecordAudioPermission)
+    }
+  }
+
+  fun startVideoRecording(requestRecordAudioPermission: suspend () -> Boolean) {
+    if (!_uiState.value.isStreaming || _uiState.value.isRecording) return
+    viewModelScope.launch {
+      // Request the mic permission only when sound-in-video is on; record video-only if it's off or
+      // the user declines. The prompt appears in context on the first record with the mic on.
+      val includeAudio = _uiState.value.includeAudioInStream && requestRecordAudioPermission()
+      if (!_uiState.value.isStreaming || _uiState.value.isRecording) return@launch
+      // If the user wanted sound but denied the mic, reflect it so the mic icon doesn't stay "on".
+      if (_uiState.value.includeAudioInStream && !includeAudio) {
+        _uiState.update { it.copy(includeAudioInStream = false) }
+      }
+      videoRecorder.setIncludeAudio(includeAudio)
+      val audioEnabled = videoRecorder.startRecording(csdCollector.complete())
+      // Glasses HFP audio may be unavailable even with the mic on; flip the icon off so it doesn't
+      // imply audio is being captured.
+      if (includeAudio && !audioEnabled) {
+        _uiState.update { it.copy(includeAudioInStream = false) }
+      }
+    }
+  }
+
+  suspend fun stopVideoRecording() {
+    if (!_uiState.value.isRecording) return
+    // The writer starts on the first keyframe. If stop lands just before that frame, wait briefly
+    // so even a quick recording finalizes to a file instead of being discarded.
+    var waited = 0L
+    while (!videoRecorder.hasStartedWriting.value && waited < KEYFRAME_WAIT_MAX_MS) {
+      delay(KEYFRAME_WAIT_STEP_MS)
+      waited += KEYFRAME_WAIT_STEP_MS
+    }
+    when (val result = videoRecorder.stopRecording()) {
+      is RecordingResult.Completed ->
+          _uiState.update { it.copy(activePreview = CapturePreview.Video(result.uri)) }
+      RecordingResult.NoRecording ->
+          wearablesViewModel.setRecentError(
+              getApplication<Application>().getString(R.string.error_recording_too_short),
+          )
+      RecordingResult.Failed ->
+          wearablesViewModel.setRecentError(
+              getApplication<Application>().getString(R.string.error_recording_save_failed),
+          )
+    }
+  }
+
+  fun toggleMic() {
+    if (!_uiState.value.isStreaming || _uiState.value.isRecording) return
+    val enabled = !_uiState.value.includeAudioInStream
+    _uiState.update { it.copy(includeAudioInStream = enabled) }
+    viewModelScope.launch {
+      try {
+        if (enabled) videoRecorder.prewarmGlassesAudio()
+        else videoRecorder.releaseGlassesAudioPrewarm()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "toggleMic glasses audio prewarm/release failed", e)
+      }
+    }
+  }
+
+  // MARK: - Dismissers
+
+  fun dismissCapturePreview() {
+    val preview = _uiState.value.activePreview
+    _uiState.update { it.copy(activePreview = null) }
+    if (preview is CapturePreview.Video) {
+      // The clip lives in the cache dir, exposed as a FileProvider content URI; delete through the
+      // resolver so it resolves back to the real cache file (the URI's path is the provider
+      // mapping,
+      // not a filesystem path). Photos are held in memory — nothing on disk to clean up.
+      viewModelScope.launch(Dispatchers.IO) {
+        runCatching {
+          getApplication<Application>().contentResolver.delete(preview.uri, null, null)
+        }
+            .onFailure { Log.w(TAG, "Failed to delete temp recording", it) }
+      }
+    }
+  }
+
+  // MARK: - Photo decoding
+
+  private fun decodePhoto(photo: PhotoData): Bitmap? =
+      when (photo) {
+        is PhotoData.Bitmap -> photo.bitmap
+        is PhotoData.HEIC -> decodeWithOrientation(photo.data)
+      }
+
+  // The glasses store orientation in an EXIF tag that BitmapFactory/ImageDecoder don't apply for
+  // HEIC, so read TAG_ORIENTATION and rotate — otherwise the preview and shared image are sideways.
+  private fun decodeWithOrientation(data: ByteBuffer): Bitmap? {
+    val buffer = data.duplicate().apply { rewind() }
+    val bytes = ByteArray(buffer.remaining())
+    buffer.get(bytes)
+
+    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    if (bitmap == null || bitmap.width == 0 || bitmap.height == 0) {
+      bitmap?.recycle()
+      Log.e(TAG, "Failed to decode captured photo")
+      return null
+    }
+
+    val matrix = exifOrientationMatrix(bytes)
+    if (matrix.isIdentity) return bitmap
+
+    // Rotating allocates a second full-size bitmap; recycle the source, and fall back to the
+    // unrotated image if the device is too low on memory to make the copy.
+    return try {
+      Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also {
+        bitmap.recycle()
+      }
+    } catch (e: OutOfMemoryError) {
+      Log.e(TAG, "Failed to rotate captured photo", e)
+      bitmap
+    }
+  }
+
+  private fun exifOrientationMatrix(bytes: ByteArray): Matrix {
+    val orientation =
+        try {
+          ByteArrayInputStream(bytes).use { input ->
+            ExifInterface(input)
+                .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+          }
+        } catch (e: IOException) {
+          Log.w(TAG, "Failed to read EXIF orientation", e)
+          ExifInterface.ORIENTATION_NORMAL
+        }
+    val matrix = Matrix()
+    when (orientation) {
+      ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+      ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+      ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+      ExifInterface.ORIENTATION_TRANSPOSE -> {
+        matrix.postRotate(90f)
+        matrix.postScale(-1f, 1f)
+      }
+      ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+      ExifInterface.ORIENTATION_TRANSVERSE -> {
+        matrix.postRotate(270f)
+        matrix.postScale(-1f, 1f)
+      }
+      ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+    }
+    return matrix
+  }
+
+  // MARK: - Unregistration
+
+  /**
+   * Ends the session once the app is no longer registered. Unregistering does not stop a live
+   * [DeviceSession] — the SDK leaves that to the app — and this view model is scoped to the
+   * activity rather than the camera screen, so nothing else would tear the session down before the
+   * next registration brought the screen back mid-stream.
+   *
+   * Stopping is enough on its own: it closes the attached capabilities, and the resulting terminal
+   * session and stream states drive the existing collectors through [onStreamTerminated] and
+   * [cleanupSession].
+   */
+  private fun handleUnregistered() {
+    session?.stop()
+  }
+
+  override fun onCleared() {
+    super.onCleared()
+    clearStreamResources()
+    session?.stop()
+    cleanupSession()
+    audioInputHandler.cleanup()
+    videoRecorder.close()
+    recorderChannel.close()
+    rawFrames.close()
+    detector?.close()
+    handTracker?.close()
+  }
+
+  class Factory(
+      private val application: Application,
+      private val wearablesViewModel: WearablesViewModel,
+  ) : ViewModelProvider.Factory {
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+      if (modelClass.isAssignableFrom(CameraViewModel::class.java)) {
+        @Suppress("UNCHECKED_CAST")
+        return CameraViewModel(application, wearablesViewModel) as T
+      }
+      throw IllegalArgumentException("Unknown ViewModel class")
+    }
+  }
+}
