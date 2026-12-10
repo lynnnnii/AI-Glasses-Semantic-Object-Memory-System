@@ -55,6 +55,11 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
    - **손 추적** 스위치: 끄면 MediaPipe를 건너뛰어 더 빠르게 동작
    - **U/V 스위치**: 색이 이상하게 보일 때 색 순서 교체
 4. 안경이 없으면 에뮬레이터에서 앱의 Mock Device Kit으로 테스트 영상(H.264)을 재생해 확인할 수 있습니다.
+5. 물체를 집어 옮긴 뒤 내려놓으면 `PLACED`가 확정되고, 그 순간의 키프레임(사진 1장 + JSON)이 저장됩니다.
+   ```bash
+   adb pull /sdcard/Android/data/com.aiglasses.yolotest/files/keyframes ./keyframes
+   adb logcat -s Placement:*    # 상태 변화, PLACED / UNCERTAIN / REIDENTIFIED, 재식별 후보 유사도
+   ```
 
 ## 구조
 
@@ -67,13 +72,32 @@ app/src/main/java/.../cameraaccess/
 │   ├── YoloDetector.kt           # ONNX Runtime, 레터박스 전처리, 클래스별 NMS(IoU 0.7)
 │   ├── HandTracker.kt            # MediaPipe 손 인식 + 왼손/오른손 투표 + 손 ID 추적
 │   ├── BoxTracker.kt             # 손 추적용 IoU·중심 거리 트래커
+│   ├── placement/
+│   │   ├── PlacementDetector.kt  # 물체별 손-물체 상태 기계, 내려놓음 확정, 기억 목록·재식별, 클래스 투표
+│   │   ├── KeyframeSelector.kt   # 놓기 전후 프레임 중 키프레임 1장 선택
+│   │   └── Appearance.kt         # YOLO 넥 특징(P3·P4)으로 192차원 외형 벡터
 │   └── tracking/
 │       ├── BotSort.kt            # BoT-SORT (ultralytics bot_sort.py / byte_tracker.py 포팅)
 │       ├── KalmanFilterXYWH.kt   # 8상태 칼만 필터
 │       └── Gmc.kt                # 카메라(머리) 움직임 보정: 밝기 영상 SAD 기반 평행이동 추정
 └── ui/DetectionOverlay.kt        # 박스·궤적·손 관절·처리 시간 패널
 app/src/test/.../tracking/BotSortTest.kt   # 정지·이동·낮은 점수·가림 후 복귀 테스트
+app/src/test/.../placement/                # 내려놓기·재식별·클래스 흔들림(21개), 키프레임(2개) 테스트
 ```
+
+### 내려놓음 판단
+
+```
+IDLE ─(손가락 접촉 투표)─▶ CONTACT ─(손과 함께 충분히 이동)─▶ HELD
+HELD ─(손가락이 떨어짐)─▶ RELEASE ─(물체 정지)─▶ PLACEMENT_PENDING ─(0.7초 유지)─▶ PLACED
+HELD 중 오래 안 보임 · 손 없이 계속 움직임 ─▶ UNCERTAIN (가방에 넣음 등, 확정하지 않음)
+```
+
+- 이동은 카메라(머리) 움직임을 뺀 장면 좌표로 판단합니다.
+- 들고 다니다 추적이 끊긴 물체는 5초 안에 외형이 비슷한 물체가 나타나면 같은 물체로 잇습니다.
+- 놓은 물체는 기억 목록에 남고, 다시 보이면 외형 + 위치로 같은 물체인지 확인해 `REIDENTIFIED`를 냅니다.
+- 손에 가려 YOLO가 폰/지갑을 헷갈려도 물체마다 클래스 표를 모아 라벨이 흔들리지 않게 합니다.
+- 외형 벡터는 `best.onnx`의 추가 출력 `feat_p3`, `feat_p4`에서 만듭니다. 추가 출력이 없는 모델이면 위치만으로 동작합니다.
 
 나머지 파일(연결, 세션, 스트리밍, 녹화 화면 등)은 Meta 샘플 앱 기반입니다.
 
@@ -100,13 +124,19 @@ app/src/test/.../tracking/BotSortTest.kt   # 정지·이동·낮은 점수·가�
 
 물체 ID 끊김: 기존 단순 트래커 100초에 ID 67개 → BoT-SORT 74초에 ID 33개, 최장 연속 추적 약 20초.
 
+내려놓기 (2026-12-10, 1인칭 데이터로 추가 학습한 팀 내부 모델 사용):
+폰을 집어 들고 이동하다 추적이 두 번 끊겼지만 외형 유사도 0.97, 0.98로 이어졌고, 내려놓은 뒤 0.76초 만에 `PLACED` 확정 · 키프레임 저장(점수 1.00).
+다시 화면에 들어왔을 때 외형 0.97로 재식별했습니다. 지갑은 들고 있는 동안은 추적됐지만 놓은 뒤 탐지가 끊겨 `UNCERTAIN`으로 끝났습니다.
+
 ## 한계
 
 - 카메라 움직임 보정(GMC)은 **평행이동만** 추정합니다 (원본의 OpenCV 아핀 추정 대신 경량 구현). 회전·확대가 큰 머리 움직임에는 약합니다.
-- ReID(외형 특징)를 쓰지 않아, 오래 가려졌다 다시 보이면 새 ID가 붙을 수 있습니다.
+- 외형 벡터는 탐지용 특징이라, 같은 종류·비슷한 생김새의 물체(예: 검은 폰 두 대)는 구분이 약할 수 있습니다.
 - 왼손/오른손 판정은 휴리스틱이라 한 손만 보일 때 가끔 바뀝니다.
-- 모델은 1인칭 영상으로 추가 학습하지 않은 베이스라인이라, 손에 쥔 물체의 점수가 낮게 나오는 경우가 있습니다.
-- 내려놓음 판단 로직, PC 서버 전송은 포함되어 있지 않습니다.
+- 레포의 `best.onnx`는 1인칭 영상으로 추가 학습하지 않은 베이스라인이라, 손에 쥔 물체(특히 지갑)를 자주 놓칩니다.
+  1인칭 데이터로 추가 학습한 모델은 비공개 데이터(팀 촬영 영상, EgoObjects 연구용 약관)를 포함해 레포에 올리지 않고 팀 내부에서만 공유합니다. 같은 이름으로 `assets/`에 넣으면 그대로 동작합니다.
+- 판단 기준값(접촉 여유, 확정 시간, 재식별 유사도 0.70 / 0.80 등)은 실기기 테스트 몇 번으로 정한 값이라 더 조정이 필요합니다.
+- PC 서버 전송은 포함되어 있지 않습니다.
 
 ## 출처 및 라이선스
 
@@ -115,4 +145,5 @@ app/src/test/.../tracking/BotSortTest.kt   # 정지·이동·낮은 점수·가�
 - **MediaPipe Hand Landmarker 모델** (`hand_landmarker.task`): Google, [Apache License 2.0](https://github.com/google-ai-edge/mediapipe/blob/master/LICENSE).
 - **BoT-SORT**: [ultralytics](https://github.com/ultralytics/ultralytics)의 `bot_sort.py` / `byte_tracker.py` 알고리즘을 참고해 코틀린으로 다시 작성했습니다. 원 논문: Aharon et al., *BoT-SORT: Robust Associations Multi-Pedestrian Tracking*, 2022.
 - **YOLO26n 모델** (`best.onnx`): [Ultralytics](https://github.com/ultralytics/ultralytics) YOLO26n(AGPL-3.0)을 팀 데이터셋 objects_v5(Roboflow 공개 데이터셋 조합)로 파인튜닝했습니다 (#13, #15).
+  외형 벡터용으로 탐지 헤드 입력 특징 두 개(`feat_p3`, `feat_p4`)를 추가 출력으로 꺼냈으며, 탐지 결과(`output0`)는 변환 전과 같습니다.
   각 데이터셋의 출처와 라이선스(CC BY 4.0 저작자 표시 등)는 [데이터셋 출처 및 라이선스 표](../src/detection/dataset_preprocessing/README.md#원본-데이터셋-출처-및-라이선스-2026-12-02-확인)를 참고하세요.
