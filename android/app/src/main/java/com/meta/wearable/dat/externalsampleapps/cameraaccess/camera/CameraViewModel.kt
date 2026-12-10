@@ -53,6 +53,9 @@ import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.TrackedObjec
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.tracking.Bbox
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.tracking.BotSort
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.tracking.Gmc
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.placement.KeyframeSelector
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.placement.PlacementDetector
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.placement.Pt
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.HandTracker
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.I420ToBitmap
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.YoloDetector
@@ -89,6 +92,7 @@ class CameraViewModel(
 
   companion object {
     private const val TAG = "CameraAccess:CameraViewModel"
+    private const val PLACE_TAG = "Placement"
     // YOLO 테스트: 안경 → 폰 블루투스 대역폭과 폰 추론 속도를 고려해 MEDIUM(504x896) 15fps로 받는다.
     private const val FRAME_RATE = 15
     private val VIDEO_QUALITY = VideoQuality.MEDIUM
@@ -129,6 +133,8 @@ class CameraViewModel(
       val objects: List<TrackedObject>,
       /** 손 추적 결과. 손 추적이 꺼져 있거나 모델 로드에 실패하면 null. */
       val hands: HandResult?,
+      /** 추적 ID → 내려놓음 상태 (기억 번호, 상태, 기억 목록이면 놓은 시각) */
+      val placement: Map<Int, PlacementDetector.ObjectStatus>,
       /** YUV → 비트맵 변환 시간 */
       val convertMs: Float,
       /** 프레임 하나 처리에 든 전체 시간 (변환 + YOLO + 손) */
@@ -138,6 +144,104 @@ class CameraViewModel(
   )
 
   private class RawFrame(val data: ByteArray, val width: Int, val height: Int)
+
+  /** 내려놓음 이벤트 기록 (화면 표시용). 대표 프레임을 못 고른 이벤트는 thumbnail/path가 null */
+  data class PlacementLog(
+      val timeText: String,
+      val key: Int,
+      val label: String,
+      val type: PlacementDetector.EventType,
+      val reason: String,
+      val handSide: String?,
+      val score: Float?,
+      val candidates: Int,
+      val thumbnail: Bitmap?,
+      val path: String?,
+  )
+
+  private val _placementLogs = MutableStateFlow<List<PlacementLog>>(emptyList())
+  val placementLogs: StateFlow<List<PlacementLog>> = _placementLogs.asStateFlow()
+
+  private fun addLog(log: PlacementLog) {
+    _placementLogs.update { (listOf(log) + it).take(5) }
+  }
+
+  private fun clock(): String =
+      java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.KOREA).format(java.util.Date())
+
+  /**
+   * 고른 대표 프레임을 저장한다: 원본 JPEG + 정보 JSON (앱 외부 파일 폴더 keyframes/).
+   * 서버 전송은 아직 하지 않는다. 화면에는 박스를 그린 작은 사진을 띄운다.
+   */
+  private fun saveKeyframe(sel: KeyframeSelector.Selection) {
+    val e = sel.event
+    val f = sel.frame
+    val uv = swapUV
+    val time = clock()
+    viewModelScope.launch(Dispatchers.IO) {
+      try {
+        val bmp = I420ToBitmap.convert(f.data, f.width, f.height, uv) ?: return@launch
+        val k = f.frameW / f.width // 기준 → 실제 배율의 역수
+        val box = f.objects.getValue(e.key).first
+        val real = RectF(box.left / k, box.top / k, box.right / k, box.bottom / k)
+        val dir = getApplication<Application>().getExternalFilesDir("keyframes")
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss_SSS", java.util.Locale.US).format(java.util.Date())
+        val name = "${stamp}_${e.label}_key${e.key}"
+        var path: String? = null
+        if (dir != null) {
+          val jpg = java.io.File(dir, "$name.jpg")
+          jpg.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+          val s = sel.scores
+          val json =
+              org.json.JSONObject()
+                  .put("event", e.type.name)
+                  .put("label", e.label)
+                  .put("objectKey", e.key)
+                  .put("trackId", e.trackId)
+                  .put("hand", e.handSide ?: org.json.JSONObject.NULL)
+                  .put("releaseToConfirmMs", e.confirmMs - e.releaseMs)
+                  .put("frameAfterReleaseMs", f.timeMs - e.releaseMs)
+                  .put("visibleAtConfirm", e.visibleAtConfirm)
+                  .put("reason", e.reason)
+                  .put("box", org.json.JSONArray(listOf(real.left, real.top, real.right, real.bottom)))
+                  .put("imageSize", org.json.JSONArray(listOf(f.width, f.height)))
+                  .put("candidates", sel.candidateCount)
+                  .put(
+                      "scores",
+                      org.json.JSONObject()
+                          .put("total", s.total.toDouble())
+                          .put("confidence", s.confidence.toDouble())
+                          .put("sharpness", s.sharpness.toDouble())
+                          .put("headStill", s.headStill.toDouble())
+                          .put("unoccluded", s.unoccluded.toDouble())
+                          .put("stability", s.stability.toDouble())
+                          .put("context", s.context.toDouble()),
+                  )
+          java.io.File(dir, "$name.json").writeText(json.toString(2))
+          path = jpg.absolutePath
+        }
+        // 화면용: 박스를 그린 축소본
+        val thumb = Bitmap.createScaledBitmap(bmp, bmp.width / 3, bmp.height / 3, true)
+        val c = android.graphics.Canvas(thumb)
+        val paint =
+            android.graphics.Paint().apply {
+              style = android.graphics.Paint.Style.STROKE
+              strokeWidth = 3f
+              color = android.graphics.Color.YELLOW
+            }
+        c.drawRect(real.left / 3, real.top / 3, real.right / 3, real.bottom / 3, paint)
+        bmp.recycle()
+        Log.i(
+            PLACE_TAG,
+            "keyframe saved key=${e.key} ${e.label} score=${"%.2f".format(sel.scores.total)} " +
+                "after=${f.timeMs - e.releaseMs}ms candidates=${sel.candidateCount} -> $path",
+        )
+        addLog(PlacementLog(time, e.key, e.label, e.type, e.reason, e.handSide, sel.scores.total, sel.candidateCount, thumb, path))
+      } catch (t: Throwable) {
+        Log.e(PLACE_TAG, "keyframe save failed", t)
+      }
+    }
+  }
 
   private val _detectionFrame = MutableStateFlow<DetectionFrame?>(null)
   val detectionFrame: StateFlow<DetectionFrame?> = _detectionFrame.asStateFlow()
@@ -243,6 +347,10 @@ class CameraViewModel(
       val botSort = BotSort()
       val gmc = Gmc()
       val trails = HashMap<Int, ArrayDeque<PointF>>()
+      // 내려놓음 판단 + 대표 프레임 선택 (모두 기준 좌표에서)
+      val placement = PlacementDetector()
+      val keyframes = KeyframeSelector()
+      val lastStates = HashMap<Int, PlacementDetector.State>()
       for (frame in rawFrames) {
         val tStart = android.os.SystemClock.elapsedRealtimeNanos()
         val bitmap = I420ToBitmap.convert(frame.data, frame.width, frame.height, swapUV) ?: continue
@@ -307,6 +415,83 @@ class CameraViewModel(
               )
             }
         val trackMs = (android.os.SystemClock.elapsedRealtimeNanos() - tTrack) / 1e6f
+
+        // 내려놓음 판단
+        val handObs =
+            handResult?.hands.orEmpty().map { h ->
+              PlacementDetector.HandObs(h.id, h.side, h.landmarks.map { Pt(it.x * k, it.y * k) })
+            }
+        val pr =
+            placement.update(
+                now,
+                tracks.map { t ->
+                  val b = t.box
+                  PlacementDetector.ObjectObs(
+                      t.id,
+                      t.classId,
+                      det.labels.getOrElse(t.classId) { "class${t.classId}" },
+                      t.score,
+                      b,
+                      // YOLO 넥 특징으로 만든 외형 벡터 (실제 프레임 좌표로 되돌려 요청)
+                      det.embed(RectF(b.left / k, b.top / k, b.right / k, b.bottom / k)),
+                  )
+                },
+                handObs,
+                shift[0] * k,
+                shift[1] * k,
+            )
+        val stateByTrack = pr.statuses.associateBy { it.trackId }
+        if (placement.reidLog.isNotEmpty()) Log.i(PLACE_TAG, "reid candidates: ${placement.reidLog.joinToString()}")
+        for (s in pr.statuses) {
+          if (lastStates[s.key] != s.state) {
+            Log.i(PLACE_TAG, "obj key=${s.key} #${s.trackId} ${s.label}: ${lastStates[s.key]} -> ${s.state}")
+            lastStates[s.key] = s.state
+          }
+        }
+        for (e in pr.events) {
+          Log.i(
+              PLACE_TAG,
+              "EVENT ${e.type} key=${e.key} #${e.trackId} ${e.label} hand=${e.handSide} " +
+                  "release→confirm ${e.confirmMs - e.releaseMs}ms visible=${e.visibleAtConfirm} (${e.reason})",
+          )
+          when (e.type) {
+            PlacementDetector.EventType.PLACED -> {
+              lastStates[e.key] = PlacementDetector.State.PLACED
+              keyframes.onPlaced(e, now)
+            }
+            PlacementDetector.EventType.UNCERTAIN -> {
+              lastStates[e.key] = PlacementDetector.State.UNCERTAIN
+              addLog(PlacementLog(clock(), e.key, e.label, e.type, e.reason, e.handSide, null, 0, null, null))
+            }
+            PlacementDetector.EventType.REIDENTIFIED ->
+                addLog(PlacementLog(clock(), e.key, e.label, e.type, e.reason, null, null, 0, null, null))
+          }
+        }
+        // 대표 프레임 후보 기록 (원본 I420 배열을 그대로 참조)
+        val keyByTrack = pr.statuses.associate { it.trackId to it.key }
+        val rec =
+            KeyframeSelector.FrameRec(
+                timeMs = now,
+                data = frame.data,
+                width = frame.width,
+                height = frame.height,
+                frameW = frame.width * k,
+                frameH = frame.height * k,
+                objects = tracks.mapNotNull { t -> keyByTrack[t.id]?.let { it to (t.box to t.score) } }.toMap(),
+                handBoxes =
+                    handObs.map { h ->
+                      Bbox(h.landmarks.minOf { it.x }, h.landmarks.minOf { it.y }, h.landmarks.maxOf { it.x }, h.landmarks.maxOf { it.y })
+                    },
+                headShift = KeyframeSelector.shiftMagnitude(shift[0] * k, shift[1] * k),
+                sharpness = KeyframeSelector.sharpness(frame.data, frame.width, frame.height),
+            )
+        val (picks, misses) = keyframes.addFrame(rec)
+        for (sel in picks) saveKeyframe(sel)
+        for (m in misses) {
+          Log.i(PLACE_TAG, "keyframe miss key=${m.event.key} ${m.event.label}: ${m.reason}")
+          addLog(PlacementLog(clock(), m.event.key, m.event.label, m.event.type, m.reason, m.event.handSide, null, 0, null, null))
+        }
+
         val totalMs = (android.os.SystemClock.elapsedRealtimeNanos() - tStart) / 1e6f
         if (lastDone > 0) {
           val inst = 1000f / (now - lastDone).coerceAtLeast(1)
@@ -314,7 +499,7 @@ class CameraViewModel(
         }
         lastDone = now
         _detectionFrame.value =
-            DetectionFrame(bitmap, result, objects, handResult, convertMs, totalMs, fps, streamFps)
+            DetectionFrame(bitmap, result, objects, handResult, stateByTrack, convertMs, totalMs, fps, streamFps)
         if (objects.isNotEmpty() || !handResult?.hands.isNullOrEmpty()) {
           Log.d(
               TAG,
