@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -41,6 +43,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.camera.CameraViewModel
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.HandTracker
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.placement.PlacementDetector
 
 private val ClassColors = listOf(Color(0xFF26C6DA), Color(0xFFFFA726), Color(0xFFAB47BC), Color(0xFF66BB6A))
 
@@ -52,9 +55,73 @@ private fun handColor(side: String): Color =
       else -> Color(0xFFFFEB3B)
     }
 
+/** 내려놓음 상태 기계 상태의 화면 표시 이름 */
+private fun stateName(s: PlacementDetector.State): String =
+    when (s) {
+      PlacementDetector.State.IDLE -> "대기"
+      PlacementDetector.State.CONTACT -> "접촉"
+      PlacementDetector.State.HELD -> "쥠"
+      PlacementDetector.State.RELEASE -> "뗌"
+      PlacementDetector.State.PLACEMENT_PENDING -> "놓음 확인 중"
+      PlacementDetector.State.PLACED -> "놓음"
+      PlacementDetector.State.UNCERTAIN -> "불확실"
+    }
+
+/** elapsedRealtime(ms) → "HH:mm:ss" */
+private fun wallClock(elapsedMs: Long): String {
+  val wall = System.currentTimeMillis() - (android.os.SystemClock.elapsedRealtime() - elapsedMs)
+  return java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.KOREA).format(java.util.Date(wall))
+}
+
+/** 화면 오른쪽 아래: 최근 내려놓음 이벤트와 고른 대표 프레임 */
+@Composable
+private fun PlacementPanel(logs: List<CameraViewModel.PlacementLog>, modifier: Modifier = Modifier) {
+  if (logs.isEmpty()) return
+  Column(
+      modifier =
+          modifier
+              .clip(RoundedCornerShape(12.dp))
+              .background(Color.Black.copy(alpha = 0.6f))
+              .padding(8.dp)
+              .width(170.dp),
+      verticalArrangement = Arrangement.spacedBy(2.dp),
+  ) {
+    val latest = logs.firstOrNull { it.thumbnail != null }
+    latest?.thumbnail?.let {
+      Image(
+          bitmap = it.asImageBitmap(),
+          contentDescription = "대표 프레임",
+          contentScale = ContentScale.Fit,
+          modifier = Modifier.fillMaxWidth(),
+      )
+    }
+    for (l in logs) {
+      val text =
+          when (l.type) {
+            PlacementDetector.EventType.PLACED ->
+                if (l.score != null) "${l.timeText} 기억#${l.key} ${l.label} 놓음 (점수 %.2f, 후보 %d)".format(l.score, l.candidates)
+                else "${l.timeText} 기억#${l.key} ${l.label} 놓음 · ${l.reason}"
+            PlacementDetector.EventType.REIDENTIFIED -> "${l.timeText} 기억#${l.key} ${l.label} 다시 찾음 · ${l.reason}"
+            PlacementDetector.EventType.UNCERTAIN -> "${l.timeText} ${l.label} 불확실 · ${l.reason}"
+          }
+      Text(
+          text,
+          color =
+              when (l.type) {
+                PlacementDetector.EventType.PLACED -> Color(0xFFFFEB3B)
+                PlacementDetector.EventType.REIDENTIFIED -> Color(0xFF80DEEA)
+                PlacementDetector.EventType.UNCERTAIN -> Color(0xFFBDBDBD)
+              },
+          fontSize = 11.sp,
+      )
+    }
+  }
+}
+
 @Composable
 fun DetectionPreview(cameraViewModel: CameraViewModel, modifier: Modifier = Modifier) {
   val frame by cameraViewModel.detectionFrame.collectAsStateWithLifecycle()
+  val placementLogs by cameraViewModel.placementLogs.collectAsStateWithLifecycle()
   val error by cameraViewModel.detectorError.collectAsStateWithLifecycle()
   var threshold by remember { mutableFloatStateOf(cameraViewModel.confidenceThreshold) }
   var swapUV by remember { mutableStateOf(cameraViewModel.swapUV) }
@@ -102,8 +169,13 @@ fun DetectionPreview(cameraViewModel: CameraViewModel, modifier: Modifier = Modi
               style = Stroke(width = 3.dp.toPx()),
           )
           labelPaint.color = color.toArgb()
+          val st =
+              f.placement[o.id]?.let { s ->
+                val mem = s.placedAtMs?.let { " · 기억#${s.key} ${wallClock(it)} 놓음" } ?: ""
+                " · ${stateName(s.state)}$mem"
+              } ?: ""
           drawContext.canvas.nativeCanvas.drawText(
-              "#${o.id} ${d.label} ${(d.score * 100).toInt()}%",
+              "#${o.id} ${d.label} ${(d.score * 100).toInt()}%$st",
               ox + d.box.left * s,
               oy + d.box.bottom * s + 16.dp.toPx(),
               labelPaint,
@@ -142,6 +214,11 @@ fun DetectionPreview(cameraViewModel: CameraViewModel, modifier: Modifier = Modi
         }
       }
     }
+
+    PlacementPanel(
+        placementLogs,
+        Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 12.dp, bottom = 120.dp),
+    )
 
     // 정보 패널 (상단 바 아래)
     Column(
