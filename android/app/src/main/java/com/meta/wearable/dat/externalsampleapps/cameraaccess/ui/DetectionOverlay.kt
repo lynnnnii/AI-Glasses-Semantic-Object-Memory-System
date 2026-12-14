@@ -102,6 +102,7 @@ private fun PlacementPanel(logs: List<CameraViewModel.PlacementLog>, modifier: M
                 if (l.score != null) "${l.timeText} 기억#${l.key} ${l.label} 놓음 (점수 %.2f, 후보 %d)".format(l.score, l.candidates)
                 else "${l.timeText} 기억#${l.key} ${l.label} 놓음 · ${l.reason}"
             PlacementDetector.EventType.REIDENTIFIED -> "${l.timeText} 기억#${l.key} ${l.label} 다시 찾음 · ${l.reason}"
+            PlacementDetector.EventType.PICKED_UP -> "${l.timeText} 기억#${l.key} ${l.label} 다시 집음"
             PlacementDetector.EventType.UNCERTAIN -> "${l.timeText} ${l.label} 불확실 · ${l.reason}"
           }
       Text(
@@ -110,6 +111,7 @@ private fun PlacementPanel(logs: List<CameraViewModel.PlacementLog>, modifier: M
               when (l.type) {
                 PlacementDetector.EventType.PLACED -> Color(0xFFFFEB3B)
                 PlacementDetector.EventType.REIDENTIFIED -> Color(0xFF80DEEA)
+                PlacementDetector.EventType.PICKED_UP -> Color(0xFFFFCC80)
                 PlacementDetector.EventType.UNCERTAIN -> Color(0xFFBDBDBD)
               },
           fontSize = 11.sp,

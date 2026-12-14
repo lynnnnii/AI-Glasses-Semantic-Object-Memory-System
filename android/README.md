@@ -25,6 +25,14 @@ mwdat_application_id=YOUR_APPLICATION_ID
 mwdat_client_token=YOUR_CLIENT_TOKEN
 ```
 
+내려놓음 이벤트를 서버로 보내려면 같은 파일에 서버 주소를 넣으세요. 비워 두면 서버로 보내지 않고 키프레임 파일만 저장합니다.
+
+```properties
+event_server_url=http://192.168.0.10:8000
+# 서버에 토큰을 설정한 경우만
+event_server_token=
+```
+
 ## 빌드 및 설치
 
 ```bash
@@ -58,7 +66,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 5. 물체를 집어 옮긴 뒤 내려놓으면 `PLACED`가 확정되고, 그 순간의 키프레임(사진 1장 + JSON)이 저장됩니다.
    ```bash
    adb pull /sdcard/Android/data/com.aiglasses.yolotest/files/keyframes ./keyframes
-   adb logcat -s Placement:*    # 상태 변화, PLACED / UNCERTAIN / REIDENTIFIED, 재식별 후보 유사도
+   adb logcat -s Placement:*    # 상태 변화, PLACED / PICKED_UP / UNCERTAIN / REIDENTIFIED, 재식별 후보 유사도
+   adb logcat -s EventUpload:*  # 서버 전송 결과 (성공, 재전송 대기, 거절)
    ```
 
 ## 구조
@@ -76,13 +85,16 @@ app/src/main/java/.../cameraaccess/
 │   │   ├── PlacementDetector.kt  # 물체별 손-물체 상태 기계, 내려놓음 확정, 기억 목록·재식별, 클래스 투표
 │   │   ├── KeyframeSelector.kt   # 놓기 전후 프레임 중 키프레임 1장 선택
 │   │   └── Appearance.kt         # YOLO 넥 특징(P3·P4)으로 192차원 외형 벡터
-│   └── tracking/
+│   ├── tracking/
 │       ├── BotSort.kt            # BoT-SORT (ultralytics bot_sort.py / byte_tracker.py 포팅)
 │       ├── KalmanFilterXYWH.kt   # 8상태 칼만 필터
 │       └── Gmc.kt                # 카메라(머리) 움직임 보정: 밝기 영상 SAD 기반 평행이동 추정
+├── upload/
+│   ├── EventMeta.kt              # 이벤트 → 서버 meta JSON (eventId, sessionId, epoch 시각, 외형, 신뢰도)
+│   └── EventUploader.kt          # POST /v1/events (multipart), outbox 파일 + 순서대로 재전송
 └── ui/DetectionOverlay.kt        # 박스·궤적·손 관절·처리 시간 패널
 app/src/test/.../tracking/BotSortTest.kt   # 정지·이동·낮은 점수·가림 후 복귀 테스트
-app/src/test/.../placement/                # 내려놓기·재식별·클래스 흔들림(21개), 키프레임(2개) 테스트
+app/src/test/.../placement/                # 내려놓기·다시 집기·재식별·클래스 흔들림(23개), 키프레임(2개) 테스트
 ```
 
 ### 내려놓음 판단
@@ -91,6 +103,7 @@ app/src/test/.../placement/                # 내려놓기·재식별·클래스 
 IDLE ─(손가락 접촉 투표)─▶ CONTACT ─(손과 함께 충분히 이동)─▶ HELD
 HELD ─(손가락이 떨어짐)─▶ RELEASE ─(물체 정지)─▶ PLACEMENT_PENDING ─(0.7초 유지)─▶ PLACED
 HELD 중 오래 안 보임 · 손 없이 계속 움직임 ─▶ UNCERTAIN (가방에 넣음 등, 확정하지 않음)
+기억 목록에 놓여 있던 물체 ─(다시 HELD)─▶ PICKED_UP (서버가 "들고 다님"으로 바꿈)
 ```
 
 - 이동은 카메라(머리) 움직임을 뺀 장면 좌표로 판단합니다.
@@ -98,6 +111,24 @@ HELD 중 오래 안 보임 · 손 없이 계속 움직임 ─▶ UNCERTAIN (가�
 - 놓은 물체는 기억 목록에 남고, 다시 보이면 외형 + 위치로 같은 물체인지 확인해 `REIDENTIFIED`를 냅니다.
 - 손에 가려 YOLO가 폰/지갑을 헷갈려도 물체마다 클래스 표를 모아 라벨이 흔들리지 않게 합니다.
 - 외형 벡터는 `best.onnx`의 추가 출력 `feat_p3`, `feat_p4`에서 만듭니다. 추가 출력이 없는 모델이면 위치만으로 동작합니다.
+
+### 서버 전송
+
+`event_server_url`을 설정하면 이벤트마다 `POST /v1/events`를 `multipart/form-data`로 1번 보냅니다.
+
+| 이벤트 | 보내는 시점 | 파트 |
+|---|---|---|
+| `PLACED` | 키프레임을 고른 뒤 | `meta` + `keyframe`(JPEG) |
+| `PICKED_UP` | 기억 목록에 놓여 있던 물체를 다시 집을 때 | `meta`만 |
+| `UNCERTAIN` | 놓았는지 알 수 없을 때 | `meta`만 |
+| `REIDENTIFIED` | 기억 목록의 물체를 다시 봤을 때 | `meta`만 |
+
+- `meta`는 기존 키프레임 JSON 필드에 `eventId`(이벤트마다 UUID), `sessionId`(앱을 켤 때마다 UUID),
+  `releaseEpochMs`·`confirmEpochMs`(Unix ms), `appearance`(192차원 외형 벡터, 없으면 뺌), `confidence`(YOLO 원래 점수)를 더한 것입니다.
+  사진 없는 이벤트는 `releaseEpochMs`와 `box`·`scores` 등 키프레임 필드를 넣지 않습니다.
+- 보낼 이벤트는 먼저 앱 내부 `outbox/`에 적고, 성공하면 지웁니다. 연결 실패·5xx·401/403은 같은 `eventId`로 순서대로 다시 보내고
+  (2초부터 최대 1분 간격), 앱을 다시 켜도 남은 것부터 보냅니다. 422 등 다른 4xx는 `outbox/rejected/`로 옮깁니다.
+- 키프레임을 고르지 못한 `PLACED`(물체가 보이는 프레임이 없음)는 서버가 사진을 필수로 받으므로 보내지 않습니다.
 
 나머지 파일(연결, 세션, 스트리밍, 녹화 화면 등)은 Meta 샘플 앱 기반입니다.
 

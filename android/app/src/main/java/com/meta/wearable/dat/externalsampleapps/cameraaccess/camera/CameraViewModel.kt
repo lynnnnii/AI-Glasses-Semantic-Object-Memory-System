@@ -42,6 +42,7 @@ import com.meta.wearable.dat.core.session.DeviceSessionState
 import com.meta.wearable.dat.core.types.DeviceSessionError
 import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.BuildConfig
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.R
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.DetectionResult
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.HevcToI420
@@ -65,6 +66,8 @@ import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.HevcParamete
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.RecordingResult
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.StreamingService
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.VideoRecorder
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.upload.EventMeta
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.upload.EventUploader
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.WearablesViewModel
 import java.io.ByteArrayInputStream
 import java.io.IOException
@@ -166,18 +169,45 @@ class CameraViewModel(
     _placementLogs.update { (listOf(log) + it).take(5) }
   }
 
+  /**
+   * 서버가 sessionId + objectKey로 같은 물체를 묶는다. objectKey는 PlacementDetector를 새로 만들 때 1부터 다시 시작하므로,
+   * PlacementDetector와 같은 수명(이 ViewModel = 앱을 켠 동안)에 하나를 만들어 쓴다.
+   */
+  private val sessionId: String = java.util.UUID.randomUUID().toString()
+
+  /** 이벤트 서버 전송. local.properties의 event_server_url이 비어 있으면 보내지 않고 파일만 저장한다 */
+  private val uploader: EventUploader? =
+      BuildConfig.EVENT_SERVER_URL.takeIf { it.isNotBlank() }?.let {
+        EventUploader(application, it, BuildConfig.EVENT_SERVER_TOKEN, viewModelScope)
+      }
+
+  /** 사진 없이 meta만 보내는 이벤트 (PICKED_UP, UNCERTAIN, REIDENTIFIED) */
+  private fun sendWithoutPhoto(e: PlacementDetector.Event) {
+    val up = uploader ?: return
+    val meta = EventMeta.base(e, sessionId, EventMeta.epochOffset())
+    viewModelScope.launch(Dispatchers.IO) {
+      try {
+        up.enqueue(meta)
+      } catch (t: Throwable) {
+        Log.e(PLACE_TAG, "event enqueue failed ${e.type} key=${e.key}", t)
+      }
+    }
+  }
+
   private fun clock(): String =
       java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.KOREA).format(java.util.Date())
 
   /**
    * 고른 대표 프레임을 저장한다: 원본 JPEG + 정보 JSON (앱 외부 파일 폴더 keyframes/).
-   * 서버 전송은 아직 하지 않는다. 화면에는 박스를 그린 작은 사진을 띄운다.
+   * 서버 주소가 설정되어 있으면 같은 JSON을 meta로, JPEG을 keyframe으로 서버에 보낸다 (PLACED).
+   * 화면에는 박스를 그린 작은 사진을 띄운다.
    */
   private fun saveKeyframe(sel: KeyframeSelector.Selection) {
     val e = sel.event
     val f = sel.frame
     val uv = swapUV
     val time = clock()
+    val offset = EventMeta.epochOffset()
     viewModelScope.launch(Dispatchers.IO) {
       try {
         val bmp = I420ToBitmap.convert(f.data, f.width, f.height, uv) ?: return@launch
@@ -192,17 +222,13 @@ class CameraViewModel(
           val jpg = java.io.File(dir, "$name.jpg")
           jpg.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
           val s = sel.scores
+          // confidence: 키프레임에서 이 물체 박스의 YOLO 원래 점수 (scores.confidence는 정규화된 품질 점수라 다름)
+          val yoloScore = f.objects.getValue(e.key).second
           val json =
-              org.json.JSONObject()
-                  .put("event", e.type.name)
-                  .put("label", e.label)
-                  .put("objectKey", e.key)
-                  .put("trackId", e.trackId)
-                  .put("hand", e.handSide ?: org.json.JSONObject.NULL)
+              EventMeta.base(e, sessionId, offset, confidence = yoloScore)
+                  .put("releaseEpochMs", e.releaseMs + offset)
                   .put("releaseToConfirmMs", e.confirmMs - e.releaseMs)
                   .put("frameAfterReleaseMs", f.timeMs - e.releaseMs)
-                  .put("visibleAtConfirm", e.visibleAtConfirm)
-                  .put("reason", e.reason)
                   .put("box", org.json.JSONArray(listOf(real.left, real.top, real.right, real.bottom)))
                   .put("imageSize", org.json.JSONArray(listOf(f.width, f.height)))
                   .put("candidates", sel.candidateCount)
@@ -219,6 +245,7 @@ class CameraViewModel(
                   )
           java.io.File(dir, "$name.json").writeText(json.toString(2))
           path = jpg.absolutePath
+          uploader?.enqueue(json, jpg)
         }
         // 화면용: 박스를 그린 축소본
         val thumb = Bitmap.createScaledBitmap(bmp, bmp.width / 3, bmp.height / 3, true)
@@ -459,12 +486,20 @@ class CameraViewModel(
               lastStates[e.key] = PlacementDetector.State.PLACED
               keyframes.onPlaced(e, now)
             }
+            PlacementDetector.EventType.PICKED_UP -> {
+              lastStates[e.key] = PlacementDetector.State.HELD
+              addLog(PlacementLog(clock(), e.key, e.label, e.type, e.reason, e.handSide, null, 0, null, null))
+              sendWithoutPhoto(e)
+            }
             PlacementDetector.EventType.UNCERTAIN -> {
               lastStates[e.key] = PlacementDetector.State.UNCERTAIN
               addLog(PlacementLog(clock(), e.key, e.label, e.type, e.reason, e.handSide, null, 0, null, null))
+              sendWithoutPhoto(e)
             }
-            PlacementDetector.EventType.REIDENTIFIED ->
-                addLog(PlacementLog(clock(), e.key, e.label, e.type, e.reason, null, null, 0, null, null))
+            PlacementDetector.EventType.REIDENTIFIED -> {
+              addLog(PlacementLog(clock(), e.key, e.label, e.type, e.reason, null, null, 0, null, null))
+              sendWithoutPhoto(e)
+            }
           }
         }
         // 대표 프레임 후보 기록 (원본 I420 배열을 그대로 참조)

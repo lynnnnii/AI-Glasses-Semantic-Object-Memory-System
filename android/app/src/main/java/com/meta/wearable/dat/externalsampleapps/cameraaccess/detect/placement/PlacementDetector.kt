@@ -6,6 +6,7 @@
 //   HELD ─(손가락이 물체에서 떨어짐)─▶ RELEASE ─(물체 정지)─▶ PLACEMENT_PENDING
 //   PLACEMENT_PENDING ─(떨어진 채 confirmMs 유지)─▶ PLACED  (이벤트)
 //   RELEASE / PLACEMENT_PENDING ─(다시 접촉)─▶ HELD          (다시 집음)
+//   기억 목록의 놓인 물체 ─(CONTACT → HELD)─▶ HELD           (PICKED_UP 이벤트, 서버가 "들고 다님"으로 바꿈)
 //   HELD 중 오래 안 보임, 손 없이 계속 움직임 ─▶ UNCERTAIN   (가방에 넣음 등, 확정하지 않음)
 //
 // 논문에서 가져온 원리
@@ -26,6 +27,7 @@
 package com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.placement
 
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.tracking.Bbox
+import java.util.UUID
 import kotlin.math.hypot
 import kotlin.math.max
 
@@ -141,7 +143,11 @@ class PlacementDetector(val cfg: Config = Config()) {
       val placedAtMs: Long? = null,
   )
 
-  enum class EventType { PLACED, UNCERTAIN, REIDENTIFIED }
+  /**
+   * PLACED: 놓음 확정. PICKED_UP: 기억 목록에 놓여 있던 물체를 다시 집음.
+   * UNCERTAIN: 놓았는지 알 수 없음 (가방에 넣음 등). REIDENTIFIED: 기억 목록의 물체를 그 자리에서 다시 봄.
+   */
+  enum class EventType { PLACED, PICKED_UP, UNCERTAIN, REIDENTIFIED }
 
   data class Event(
       val type: EventType,
@@ -160,6 +166,12 @@ class PlacementDetector(val cfg: Config = Config()) {
       /** 확정 순간 물체가 화면에 보였는지 (놓고 바로 고개를 돌리면 false) */
       val visibleAtConfirm: Boolean,
       val reason: String,
+      /** 마지막으로 본 박스의 YOLO 탐지 점수 (0~1) */
+      val score: Float = 0f,
+      /** 물체 외형 벡터 (기억 목록에 들고 있는 것과 같음). 없으면 null */
+      val appearance: FloatArray? = null,
+      /** 서버 중복 저장 방지용 ID. 이벤트마다 한 번 만들고, 다시 보낼 때도 같은 값을 쓴다 */
+      val eventId: String = UUID.randomUUID().toString(),
   )
 
   data class Result(val statuses: List<ObjectStatus>, val events: List<Event>)
@@ -376,6 +388,8 @@ class PlacementDetector(val cfg: Config = Config()) {
             handSide = null,
             visibleAtConfirm = true,
             reason = "외형 %.2f · 거리 %.0fpx · 종합 %.2f".format(bestSim, bestDist, bestScore),
+            score = o.score,
+            appearance = r.appearance?.copyOf(),
         )
     return m
   }
@@ -550,7 +564,11 @@ class PlacementDetector(val cfg: Config = Config()) {
         val moved = hypot(sc.x - m.contactStartScene.x, sc.y - m.contactStartScene.y)
         if (moved > max(cfg.heldMovePx, diag(o.box) * cfg.heldMoveRatio)) {
           enter(m, State.HELD)
-          records[m.key]?.resting = false // 놓아둔 물체를 다시 집음
+          val r = records[m.key]
+          if (r != null && r.resting) {
+            r.resting = false // 놓아둔 물체를 다시 집음
+            events += event(m, EventType.PICKED_UP, nowMs, visible = true, reason = "놓아둔 물체를 다시 집음")
+          }
         } else if (!m.contact && nowMs - m.lastContactMs > cfg.contactLostMs) {
           enter(m, m.restState)
         }
@@ -693,6 +711,8 @@ class PlacementDetector(val cfg: Config = Config()) {
           handSide = m.handSide,
           visibleAtConfirm = visible,
           reason = reason,
+          score = m.score,
+          appearance = m.appearance?.copyOf(),
       )
 
   companion object {

@@ -23,6 +23,10 @@ val localProperties =
       }
     }
 
+/** BuildConfig 문자열 상수로 넣을 수 있게 따옴표·역슬래시를 escape 한다 */
+fun buildConfigString(value: String): String =
+    "\"" + value.trim().replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
 android {
   namespace = "com.meta.wearable.dat.externalsampleapps.cameraaccess"
   compileSdk = 36
@@ -48,6 +52,12 @@ android {
         localProperties.getProperty("mwdat_application_id", "")
     manifestPlaceholders["mwdat_client_token"] =
         localProperties.getProperty("mwdat_client_token", "")
+
+    // 내려놓음 이벤트 서버 (POST /v1/events). 비워 두면 서버로 보내지 않고 키프레임 파일만 저장한다.
+    // local.properties 예: event_server_url=http://192.168.0.10:8000
+    buildConfigField("String", "EVENT_SERVER_URL", buildConfigString(localProperties.getProperty("event_server_url", "")))
+    // 서버에 토큰을 설정한 경우만: Authorization: Bearer <토큰>
+    buildConfigField("String", "EVENT_SERVER_TOKEN", buildConfigString(localProperties.getProperty("event_server_token", "")))
   }
 
   buildTypes {

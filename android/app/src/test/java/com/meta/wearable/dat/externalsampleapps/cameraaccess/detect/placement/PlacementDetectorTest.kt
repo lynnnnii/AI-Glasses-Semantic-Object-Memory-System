@@ -192,6 +192,38 @@ class PlacementDetectorTest {
     assertEquals(State.PLACED, r.states.last())
   }
 
+  @Test
+  fun pickingUpPlacedObjectMakesOnePickedUpEvent() {
+    val r = Run()
+    val look = vec(1)
+    val x = pickWithLook(r, look)
+    repeat(10) { r.step(listOf(phoneA(1, x, 600f, look)), listOf(hand(1, x + 200f, 850f))) } // 내려놓음
+    val placed = r.events.single { it.type == EventType.PLACED }
+    assertTrue("PLACED에 외형 벡터가 실려야 함", placed.appearance != null)
+    assertTrue("PLACED에 YOLO 점수가 실려야 함", placed.score > 0f)
+    // 다시 잡고 들어 올려 옮김
+    var x2 = x
+    repeat(3) { r.step(listOf(phoneA(1, x2, 600f, look)), listOf(hand(1, x2, 600f))) }
+    repeat(6) {
+      x2 -= 15f
+      r.step(listOf(phoneA(1, x2, 600f, look)), listOf(hand(1, x2, 600f)))
+    }
+    val picked = r.events.filter { it.type == EventType.PICKED_UP }
+    assertEquals("PICKED_UP 1번: ${r.events}", 1, picked.size)
+    assertEquals("같은 기억 번호", placed.key, picked[0].key)
+    assertTrue("이벤트마다 eventId가 다름", picked[0].eventId != placed.eventId)
+    assertEquals(State.HELD, r.states.last())
+    assertTrue("기억 목록은 놓인 상태가 아님", !r.d.placedRecords.single().resting)
+  }
+
+  @Test
+  fun firstPickMakesNoPickedUpEvent() {
+    val r = Run()
+    pickWithLook(r, vec(1))
+    assertTrue(State.HELD in r.states)
+    assertTrue("놓은 적 없는 물체를 집으면 이벤트 없음: ${r.events}", r.events.isEmpty())
+  }
+
   /** 외형 벡터를 가진 폰을 집어 들고 HELD까지 */
   private fun pickWithLook(r: Run, look: FloatArray, id: Int = 1): Float {
     var x = 250f
