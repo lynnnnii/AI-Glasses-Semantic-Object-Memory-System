@@ -182,11 +182,7 @@ class CameraViewModel(
   private val sessionId: String = java.util.UUID.randomUUID().toString()
 
   /** 폰마다 고정된 ID (처음 실행 때 만들어 저장). 서버가 sessionId와 함께 기기를 구분한다 */
-  private val deviceId: String =
-      application.getSharedPreferences("upload", android.content.Context.MODE_PRIVATE).let { p ->
-        p.getString("deviceId", null)
-            ?: java.util.UUID.randomUUID().toString().also { p.edit().putString("deviceId", it).apply() }
-      }
+  private val deviceId: String = EventMeta.deviceId(application)
 
   /** 이벤트 서버 전송. local.properties의 event_server_url이 비어 있으면 보내지 않고 파일만 저장한다 */
   private val uploader: EventUploader? =

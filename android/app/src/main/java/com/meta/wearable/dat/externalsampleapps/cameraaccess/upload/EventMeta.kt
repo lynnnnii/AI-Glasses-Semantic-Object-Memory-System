@@ -8,12 +8,20 @@
 
 package com.meta.wearable.dat.externalsampleapps.cameraaccess.upload
 
+import android.content.Context
 import android.os.SystemClock
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.placement.PlacementDetector
 import org.json.JSONArray
 import org.json.JSONObject
 
 object EventMeta {
+
+  /** 폰마다 고정된 ID (처음 부를 때 만들어 저장). 이벤트 전송과 질의에 같이 쓴다 */
+  fun deviceId(context: Context): String {
+    val p = context.getSharedPreferences("upload", Context.MODE_PRIVATE)
+    return p.getString("deviceId", null)
+        ?: java.util.UUID.randomUUID().toString().also { p.edit().putString("deviceId", it).apply() }
+  }
 
   /** elapsedRealtime → epoch ms 차이. 만드는 순간에 한 번 구해 같은 이벤트의 시각에 똑같이 더한다 */
   fun epochOffset(): Long = System.currentTimeMillis() - SystemClock.elapsedRealtime()

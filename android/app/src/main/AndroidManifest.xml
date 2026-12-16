@@ -26,6 +26,13 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <!-- usesCleartextTraffic: 팀 이벤트 서버가 http://(평문)라 Android 9부터 막히는 평문 통신을 허용 -->
+    <!-- Android 11+: 물건 찾기 답을 TextToSpeech로 읽으려면 TTS 엔진이 보여야 한다 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

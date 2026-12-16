@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -47,7 +48,9 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -71,6 +74,7 @@ fun CameraAccessScaffold(
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val snackbarHostState = remember { SnackbarHostState() }
   val bottomSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+  var isFindVisible by remember { mutableStateOf(false) }
 
   // Observe recent errors and show snackbar
   LaunchedEffect(uiState.recentError?.id) {
@@ -118,6 +122,19 @@ fun CameraAccessScaffold(
             }
           },
       )
+
+      // 물건 찾기: 안경 연결과 상관없이 언제든 열 수 있다
+      FloatingActionButton(
+          onClick = { isFindVisible = true },
+          modifier = Modifier.align(Alignment.CenterStart),
+          containerColor = AppColor.DeepBlue,
+          contentColor = Color.White,
+      ) {
+        Icon(Icons.Default.Search, contentDescription = "물건 찾기")
+      }
+      if (isFindVisible) {
+        ModalBottomSheet(onDismissRequest = { isFindVisible = false }) { FindScreen() }
+      }
 
       if (BuildConfig.DEBUG) {
         FloatingActionButton(
