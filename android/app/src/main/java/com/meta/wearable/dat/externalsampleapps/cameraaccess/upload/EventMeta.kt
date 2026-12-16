@@ -1,7 +1,7 @@
 // EventMeta - 내려놓음 이벤트를 서버(POST /v1/events)로 보낼 meta JSON으로 만든다.
 //
 // 기존 키프레임 JSON 필드는 이름 그대로 두고, 서버가 요청한 필드를 맨 위 수준에 더한다.
-//   필수: eventId, sessionId, releaseEpochMs(사진 있는 PLACED만), confirmEpochMs
+//   필수: eventId, deviceId, sessionId, releaseEpochMs(사진 있는 PLACED만), confirmEpochMs
 //   권장: appearance(192차원 외형 벡터, 없으면 뺌), confidence(YOLO 원래 점수 0~1)
 // 시각: PlacementDetector는 SystemClock.elapsedRealtime() 기준이라, 만들 때 epoch(Unix ms)로 바꾼다.
 // PLACED 사진: 안경 고화질 원본을 keyframe으로 보내고, 스트림 박스는 해상도 비율로 늘려 box로 보낸다 (scaleBox).
@@ -25,6 +25,7 @@ object EventMeta {
   fun base(
       e: PlacementDetector.Event,
       sessionId: String,
+      deviceId: String,
       offset: Long,
       confidence: Float = e.score,
   ): JSONObject {
@@ -36,6 +37,7 @@ object EventMeta {
             .put("trackId", e.trackId)
             .put("eventId", e.eventId)
             .put("sessionId", sessionId)
+            .put("deviceId", deviceId)
             .put("confirmEpochMs", e.confirmMs + offset)
             .put("hand", e.handSide ?: JSONObject.NULL)
             .put("visibleAtConfirm", e.visibleAtConfirm)

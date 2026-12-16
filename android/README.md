@@ -67,7 +67,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
    ```bash
    adb pull /sdcard/Android/data/com.aiglasses.yolotest/files/keyframes ./keyframes
    adb logcat -s Placement:*    # 상태 변화, PLACED / PICKED_UP / UNCERTAIN / REIDENTIFIED, 재식별 후보 유사도
-   adb logcat -s EventUpload:*  # 서버 전송 결과 (성공, 재전송 대기, 거절)
+   adb logcat -s EventUpload:*  # 시작 때 서버 health, 전송 결과 (성공, 재전송 대기, 거절)
    ```
 
 ## 구조
@@ -123,7 +123,7 @@ HELD 중 오래 안 보임 · 손 없이 계속 움직임 ─▶ UNCERTAIN (가�
 | `UNCERTAIN` | 놓았는지 알 수 없을 때 | `meta`만 |
 | `REIDENTIFIED` | 기억 목록의 물체를 다시 봤을 때 | `meta`만 |
 
-- `meta`는 기존 키프레임 JSON 필드에 `eventId`(이벤트마다 UUID), `sessionId`(앱을 켤 때마다 UUID),
+- `meta`는 기존 키프레임 JSON 필드에 `eventId`(이벤트마다 UUID), `deviceId`(폰마다 고정 UUID), `sessionId`(앱을 켤 때마다 UUID),
   `releaseEpochMs`·`confirmEpochMs`(Unix ms), `appearance`(192차원 외형 벡터, 없으면 뺌), `confidence`(YOLO 원래 점수)를 더한 것입니다.
   사진 없는 이벤트는 `releaseEpochMs`와 `box`·`scores` 등 키프레임 필드를 넣지 않습니다.
 - 보낼 이벤트는 먼저 앱 내부 `outbox/`에 적고, 성공하면 지웁니다. 연결 실패·5xx·401/403은 같은 `eventId`로 순서대로 다시 보내고
@@ -146,7 +146,7 @@ PLACED `meta` 예 (값은 예시):
 
 ```json
 {"event": "PLACED", "label": "wallet", "objectKey": 3, "trackId": 41,
- "eventId": "0b6f…", "sessionId": "9a1c…", "timestampMs": 1765860000000,
+ "eventId": "0b6f…", "deviceId": "5d2e…", "sessionId": "9a1c…", "timestampMs": 1765860000000,
  "releaseEpochMs": 1765860000000, "confirmEpochMs": 1765860000760,
  "box": [678.6, 1180.6, 884.0, 1371.4], "imageSize": [1500, 2000],
  "streamBox": [228.0, 528.9, 297.0, 614.4], "streamImageSize": [504, 896],

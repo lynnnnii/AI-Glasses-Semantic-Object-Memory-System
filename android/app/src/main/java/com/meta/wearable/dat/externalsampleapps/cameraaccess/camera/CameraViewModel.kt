@@ -181,6 +181,13 @@ class CameraViewModel(
    */
   private val sessionId: String = java.util.UUID.randomUUID().toString()
 
+  /** 폰마다 고정된 ID (처음 실행 때 만들어 저장). 서버가 sessionId와 함께 기기를 구분한다 */
+  private val deviceId: String =
+      application.getSharedPreferences("upload", android.content.Context.MODE_PRIVATE).let { p ->
+        p.getString("deviceId", null)
+            ?: java.util.UUID.randomUUID().toString().also { p.edit().putString("deviceId", it).apply() }
+      }
+
   /** 이벤트 서버 전송. local.properties의 event_server_url이 비어 있으면 보내지 않고 파일만 저장한다 */
   private val uploader: EventUploader? =
       BuildConfig.EVENT_SERVER_URL.takeIf { it.isNotBlank() }?.let {
@@ -190,7 +197,7 @@ class CameraViewModel(
   /** 사진 없이 meta만 보내는 이벤트 (PICKED_UP, UNCERTAIN, REIDENTIFIED) */
   private fun sendWithoutPhoto(e: PlacementDetector.Event) {
     val up = uploader ?: return
-    val meta = EventMeta.base(e, sessionId, EventMeta.epochOffset())
+    val meta = EventMeta.base(e, sessionId, deviceId, EventMeta.epochOffset())
     viewModelScope.launch(Dispatchers.IO) {
       try {
         up.enqueue(meta)
@@ -276,7 +283,7 @@ class CameraViewModel(
           // confidence: 키프레임에서 이 물체 박스의 YOLO 원래 점수 (scores.confidence는 정규화된 품질 점수라 다름)
           val yoloScore = f.objects.getValue(e.key).second
           val json =
-              EventMeta.base(e, sessionId, offset, confidence = yoloScore)
+              EventMeta.base(e, sessionId, deviceId, offset, confidence = yoloScore)
                   .put("releaseEpochMs", e.releaseMs + offset)
                   .put("releaseToConfirmMs", e.confirmMs - e.releaseMs)
                   .put("frameAfterReleaseMs", f.timeMs - e.releaseMs)
