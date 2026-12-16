@@ -130,6 +130,30 @@ HELD 중 오래 안 보임 · 손 없이 계속 움직임 ─▶ UNCERTAIN (가�
   (2초부터 최대 1분 간격), 앱을 다시 켜도 남은 것부터 보냅니다. 422 등 다른 4xx는 `outbox/rejected/`로 옮깁니다.
 - 키프레임을 고르지 못한 `PLACED`(물체가 보이는 프레임이 없음)는 서버가 사진을 필수로 받으므로 보내지 않습니다.
 
+#### PLACED 사진: 안경 고화질 원본
+
+`PLACED`가 확정되는 순간 안경으로 고화질 사진을 한 장 찍어(`Stream.capturePhoto`) `keyframe`으로 보냅니다.
+서버가 이 사진 전체에서 물건을 찾고 외형 벡터를 만듭니다 (서버 담당 문서 "폰→서버 전송 형식 변경 계획").
+
+- 사진: 긴 변 2000px로 줄인 원본 JPEG (박스·글자 없음). 앱 `keyframes/`에 `<이름>_hires.jpg`로도 남깁니다.
+- `timestampMs`: 놓은 시각(Unix ms, `releaseEpochMs`와 같은 값).
+- `box`, `imageSize`: 스트림 박스를 고화질 해상도 비율로 늘린 값과 고화질 사진 크기. 서버는 힌트로만 씁니다.
+  스트림 원래 값은 `streamBox`, `streamImageSize`로 같이 보냅니다 (변환 확인용).
+- 사진을 못 찍었거나(촬영 실패, 10초 초과) 가로·세로 방향이 달라 박스를 옮길 수 없으면, 지금까지처럼 스트림 프레임과 스트림 박스를 보냅니다.
+- 서버 새 형식이 반영되기 전에도 받도록 기존 필드(`label`, `objectKey`, `sessionId` 등)는 그대로 둡니다.
+
+PLACED `meta` 예 (값은 예시):
+
+```json
+{"event": "PLACED", "label": "wallet", "objectKey": 3, "trackId": 41,
+ "eventId": "0b6f…", "sessionId": "9a1c…", "timestampMs": 1765860000000,
+ "releaseEpochMs": 1765860000000, "confirmEpochMs": 1765860000760,
+ "box": [678.6, 1180.6, 884.0, 1371.4], "imageSize": [1500, 2000],
+ "streamBox": [228.0, 528.9, 297.0, 614.4], "streamImageSize": [504, 896],
+ "confidence": 0.81, "appearance": [/* 192개 */], "hand": "right", "visibleAtConfirm": true,
+ "reason": "…", "releaseToConfirmMs": 760, "frameAfterReleaseMs": 120, "candidates": 9, "scores": {…}}
+```
+
 나머지 파일(연결, 세션, 스트리밍, 녹화 화면 등)은 Meta 샘플 앱 기반입니다.
 
 ### 주요 설정
