@@ -4,10 +4,10 @@
 //   예시 질문 칩을 누르거나 키보드 버튼으로 글자로도 묻는다.
 //   안경 마이크는 카메라 영상과 블루투스 대역을 나눠 쓰므로 한 마디 듣고 바로 놓아준다.
 // 답: 서버(QueryClient)의 speech를 크게 보여 주고 TextToSpeech로 읽는다 (안경이 블루투스 오디오면 안경 스피커).
-//   근거 사진에는 서버가 준 box_norm으로 물건 위치를 그린다.
+//   답 글자 아래 근거 사진을 화면 폭 가득, 서버가 준 box_norm의 물건이 가운데 오게 자르고 노란 초점 브래킷으로 표시한다.
 // "내 거 아니야"(버튼, 또는 "이거 내 거 아닌데" 같은 말): 서버가 같이 준 다른 후보를 하나씩 보여 주고 읽어 준다.
 //   확정 안 된 답(등록 물건 후보가 있음)이면 서버에 "아니다"를 알려 다음 답에 반영되게 한다.
-// 안경 기록 상태는 위쪽 카드로만 보여 주고, 미리보기·연결 화면은 그 카드의 버튼으로 연다 (부수 기능).
+// 안경 기록 상태는 위쪽에 작게(기록 중) 또는 배너(꺼짐)로 보여 주고, 미리보기·연결 화면은 그 카드의 버튼으로 연다 (부수 기능).
 
 @file:OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 
@@ -29,6 +29,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -37,17 +39,15 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -71,12 +71,13 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -87,6 +88,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -97,16 +99,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.AudioInputHandler
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.upload.EventMeta
@@ -115,6 +118,8 @@ import java.io.IOException
 import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.max
+import kotlin.math.min
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -140,6 +145,8 @@ fun FindScreen(glasses: GlassesStatus, onOpenGlasses: () -> Unit, modifier: Modi
   var answer by remember { mutableStateOf<QueryClient.Answer?>(null) }
   var error by remember { mutableStateOf<String?>(null) }
   var photo by remember { mutableStateOf<ImageBitmap?>(null) }
+  /** 보여 줄 사진이 있다 (불러오는 중 포함). 사진 자리를 미리 잡아 둔다 */
+  var expectPhoto by remember { mutableStateOf(false) }
   /** 지금 보여 주는 것: -1 = 서버 답, 0.. = answer.others의 몇 번째 후보, others.size = 후보를 다 봄 */
   var shownOther by remember { mutableStateOf(-1) }
   var shownText by remember { mutableStateOf<String?>(null) }
@@ -163,6 +170,7 @@ fun FindScreen(glasses: GlassesStatus, onOpenGlasses: () -> Unit, modifier: Modi
   fun show(img: QueryClient.Image?) {
     photo = null
     shownBox = img?.boxNorm
+    expectPhoto = img != null
     if (img == null) return
     scope.launch {
       photo =
@@ -171,6 +179,7 @@ fun FindScreen(glasses: GlassesStatus, onOpenGlasses: () -> Unit, modifier: Modi
                 .onFailure { Log.w(TAG, "image ${img.url} failed: ${it.message}") }
                 .getOrNull()
           }
+      if (photo == null) expectPhoto = false
     }
   }
 
@@ -288,22 +297,21 @@ fun FindScreen(glasses: GlassesStatus, onOpenGlasses: () -> Unit, modifier: Modi
           .navigationBarsPadding()
           .imePadding(),
   ) {
-    Column(Modifier.padding(horizontal = 20.dp).padding(top = 16.dp)) {
-      Text("어디뒀지", style = MaterialTheme.typography.titleLarge)
-      Spacer(Modifier.height(12.dp))
-      GlassesCard(glasses, onOpenGlasses)
+    Row(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 14.dp).height(40.dp), verticalAlignment = Alignment.CenterVertically) {
+      Text("어디뒀지", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+      // 기록 중이면 할 일이 없으니 작게, 아니면 아래 배너로 켜는 버튼을 보여 준다
+      if (glasses.recording) GlassesPill(glasses, onOpenGlasses)
     }
+    if (!glasses.recording) GlassesBanner(glasses, onOpenGlasses)
 
-    Column(
-        Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 20.dp),
-    ) {
+    Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 20.dp)) {
       if (!QueryClient.configured) {
         Notice("서버 주소가 설정되지 않았어요", "android/local.properties의 event_server_url을 넣고 다시 빌드해 주세요.")
         return@Column
       }
       AnimatedContent(
           targetState = phase,
-          transitionSpec = { (fadeIn(tween(220)) + slideInVertically { it / 12 }) togetherWith fadeOut(tween(120)) },
+          transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(120)) },
           label = "phase",
       ) { p ->
         when (p) {
@@ -318,6 +326,7 @@ fun FindScreen(glasses: GlassesStatus, onOpenGlasses: () -> Unit, modifier: Modi
                     answer = a,
                     shownOther = shownOther,
                     text = shownText ?: a.speech,
+                    expectPhoto = expectPhoto,
                     photo = photo,
                     box = shownBox,
                     onReplay = { shownText?.let(::say) },
@@ -344,23 +353,43 @@ fun FindScreen(glasses: GlassesStatus, onOpenGlasses: () -> Unit, modifier: Modi
   }
 }
 
+/** 화면 좌우 여백. 답 사진만 이 여백 없이 화면 폭을 다 쓴다 */
+private val Edge = 20.dp
+
 @Composable
-private fun GlassesCard(s: GlassesStatus, onOpen: () -> Unit) {
+private fun GlassesPill(s: GlassesStatus, onOpen: () -> Unit) {
   Surface(
-      shape = RoundedCornerShape(18.dp),
+      onClick = onOpen,
+      shape = RoundedCornerShape(50),
       color = MaterialTheme.colorScheme.surface,
       border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+      modifier = Modifier.semantics { contentDescription = "${s.title}. ${s.action} 열기" },
   ) {
-    Row(Modifier.padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-      StatusDot(s.recording)
-      Spacer(Modifier.width(10.dp))
+    Row(Modifier.padding(start = 6.dp, end = 12.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+      StatusDot(true)
+      Text(s.title, style = MaterialTheme.typography.labelMedium)
+    }
+  }
+}
+
+@Composable
+private fun GlassesBanner(s: GlassesStatus, onOpen: () -> Unit) {
+  Surface(
+      shape = RoundedCornerShape(16.dp),
+      color = MaterialTheme.colorScheme.surface,
+      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+      modifier = Modifier.padding(horizontal = Edge).padding(top = 10.dp),
+  ) {
+    Row(Modifier.padding(start = 10.dp, end = 12.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+      StatusDot(false)
+      Spacer(Modifier.width(4.dp))
       Column(Modifier.weight(1f)) {
         Text(s.title, style = MaterialTheme.typography.titleMedium)
         Text(s.detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
       }
       Spacer(Modifier.width(8.dp))
-      OutlinedButton(onClick = onOpen, contentPadding = ButtonDefaults.TextButtonContentPadding) {
-        Text(s.action, Modifier.padding(horizontal = 6.dp))
+      Button(onClick = onOpen, contentPadding = ButtonDefaults.TextButtonContentPadding) {
+        Text(s.action, Modifier.padding(horizontal = 8.dp))
       }
     }
   }
@@ -372,32 +401,32 @@ private fun StatusDot(on: Boolean) {
       rememberInfiniteTransition(label = "dot")
           .animateFloat(1f, 2.2f, infiniteRepeatable(tween(1200), RepeatMode.Restart), label = "dot")
   Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-    if (on) Box(Modifier.size(10.dp).scale(pulse).clip(CircleShape).background(FindColor.Found.copy(alpha = (2.2f - pulse) / 1.2f * 0.4f)))
-    Box(Modifier.size(10.dp).clip(CircleShape).background(if (on) FindColor.Found else FindColor.Missing))
+    if (on) Box(Modifier.size(9.dp).scale(pulse).clip(CircleShape).background(FindColor.Marigold.copy(alpha = (2.2f - pulse) / 1.2f * 0.5f)))
+    Box(Modifier.size(9.dp).clip(CircleShape).background(if (on) FindColor.Marigold else FindColor.InkSoft.copy(alpha = 0.45f)))
   }
 }
 
 @Composable
 private fun Welcome(onSuggestion: (String) -> Unit) {
-  Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-    Spacer(Modifier.height(20.dp))
+  Column(Modifier.padding(horizontal = Edge)) {
+    Spacer(Modifier.height(24.dp))
     Text("무엇을\n찾고 있나요?", style = MaterialTheme.typography.displaySmall)
+    Spacer(Modifier.height(10.dp))
     Text(
-        "마이크를 누르고 물어보세요. 안경이 마지막으로 내려놓는 걸 본 곳을 알려 드려요.",
+        "마이크를 누르고 물어보세요. 안경이 물건을 내려놓는 걸 본 곳을 사진과 함께 알려 드려요.",
         style = MaterialTheme.typography.bodyLarge,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
-    Spacer(Modifier.height(4.dp))
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-      SUGGESTIONS.forEach { s ->
-        Surface(
-            onClick = { onSuggestion(s) },
-            shape = RoundedCornerShape(50),
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        ) {
-          Text(s, Modifier.padding(horizontal = 14.dp, vertical = 9.dp), style = MaterialTheme.typography.labelLarge)
-        }
+    Spacer(Modifier.height(20.dp))
+    SUGGESTIONS.forEachIndexed { i, s ->
+      if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+      Row(
+          Modifier.fillMaxWidth().clickable { onSuggestion(s) }.padding(vertical = 14.dp),
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Icon(Icons.Filled.Search, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(s, style = MaterialTheme.typography.bodyLarge)
       }
     }
   }
@@ -405,7 +434,7 @@ private fun Welcome(onSuggestion: (String) -> Unit) {
 
 @Composable
 private fun Status(title: String, detail: String) {
-  Column(Modifier.fillMaxWidth().padding(top = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+  Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
     Text(title, style = MaterialTheme.typography.displaySmall)
     Spacer(Modifier.height(8.dp))
     Text(detail, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -415,12 +444,13 @@ private fun Status(title: String, detail: String) {
 @Composable
 private fun Notice(title: String, detail: String) {
   Surface(
-      shape = RoundedCornerShape(24.dp),
+      shape = RoundedCornerShape(16.dp),
       color = MaterialTheme.colorScheme.surface,
       border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+      modifier = Modifier.padding(horizontal = Edge),
   ) {
     Row(Modifier.fillMaxWidth().padding(20.dp)) {
-      Icon(Icons.Filled.SearchOff, contentDescription = null, tint = FindColor.Accent)
+      Icon(Icons.Filled.SearchOff, contentDescription = null)
       Spacer(Modifier.width(12.dp))
       Column {
         Text(title, style = MaterialTheme.typography.titleMedium)
@@ -431,16 +461,26 @@ private fun Notice(title: String, detail: String) {
   }
 }
 
-/** 서버 result → (배지 글자, 글자색, 바탕색) */
+/** 서버 result → (배지 글자, 글자색, 바탕색). 확실히 찾았을 때만 초점색(메리골드) */
 private fun badge(result: String): Triple<String, Color, Color> =
     when (result) {
-      "found" -> Triple("찾았어요", FindColor.Found, FindColor.FoundSoft)
+      "found" -> Triple("찾았어요", FindColor.Ink, FindColor.Marigold)
       "provisional" -> Triple("아마 여기예요", FindColor.Maybe, FindColor.MaybeSoft)
       "lost_track" -> Triple("놓친 뒤로 못 봤어요", FindColor.Maybe, FindColor.MaybeSoft)
-      "no_record" -> Triple("기록이 없어요", FindColor.Missing, FindColor.MissingSoft)
-      "unknown_object" -> Triple("모르는 물건이에요", FindColor.Missing, FindColor.MissingSoft)
-      else -> Triple(result, FindColor.Missing, FindColor.MissingSoft)
+      "no_record" -> Triple("기록이 없어요", FindColor.InkSoft, FindColor.MissingSoft)
+      "unknown_object" -> Triple("모르는 물건이에요", FindColor.InkSoft, FindColor.MissingSoft)
+      else -> Triple(result, FindColor.InkSoft, FindColor.MissingSoft)
     }
+
+@Composable
+private fun Badge(label: String, fg: Color, bg: Color, modifier: Modifier = Modifier) {
+  Text(
+      label,
+      modifier.clip(RoundedCornerShape(50)).background(bg).padding(horizontal = 12.dp, vertical = 5.dp),
+      color = fg,
+      style = MaterialTheme.typography.labelMedium,
+  )
+}
 
 @Composable
 private fun AnswerCard(
@@ -448,6 +488,7 @@ private fun AnswerCard(
     answer: QueryClient.Answer,
     shownOther: Int,
     text: String,
+    expectPhoto: Boolean,
     photo: ImageBitmap?,
     box: FloatArray?,
     onReplay: () -> Unit,
@@ -458,47 +499,101 @@ private fun AnswerCard(
         shownOther < 0 -> badge(answer.result)
         shownOther < answer.others.size ->
             Triple("다른 후보 ${shownOther + 1}/${answer.others.size}", FindColor.Maybe, FindColor.MaybeSoft)
-        else -> Triple("후보를 다 봤어요", FindColor.Missing, FindColor.MissingSoft)
+        else -> Triple("후보를 다 봤어요", FindColor.InkSoft, FindColor.MissingSoft)
       }
-  Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-    Text("“$question”", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    Surface(
-        shape = RoundedCornerShape(28.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-    ) {
-      Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text(
-            label,
-            Modifier.clip(RoundedCornerShape(50)).background(bg).padding(horizontal = 12.dp, vertical = 5.dp),
-            color = fg,
-            style = MaterialTheme.typography.labelMedium,
-        )
-        Text(text, style = MaterialTheme.typography.headlineSmall)
-        AnimatedVisibility(visible = photo != null, enter = fadeIn(tween(300))) {
-          photo?.let { bmp ->
-            Box(Modifier.fillMaxWidth().aspectRatio(bmp.width.toFloat() / bmp.height).clip(RoundedCornerShape(18.dp))) {
-              Image(bmp, contentDescription = "내려놓은 순간 사진", contentScale = ContentScale.FillBounds, modifier = Modifier.fillMaxSize())
-              if (box != null) {
-                Canvas(Modifier.fillMaxSize()) {
-                  val tl = Offset(box[0] * size.width, box[1] * size.height)
-                  val sz = Size((box[2] - box[0]) * size.width, (box[3] - box[1]) * size.height)
-                  drawRect(Color.Black.copy(alpha = 0.35f), tl, sz, style = Stroke(width = 7.dp.toPx()))
-                  drawRect(FindColor.Accent, tl, sz, style = Stroke(width = 3.dp.toPx()))
-                }
-              }
-            }
-          }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-          OutlinedButton(onClick = onReplay, modifier = Modifier.weight(1f)) {
-            Icon(Icons.Filled.Replay, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("다시 듣기")
-          }
-          FilledTonalButton(onClick = onNotMine, modifier = Modifier.weight(1f)) { Text("내 거 아니야") }
-        }
+  // 보여 주는 기록이 있을 때만 "내 거 아니야"가 뜻이 있다
+  val showsRecord =
+      if (shownOther < 0) answer.result in setOf("found", "provisional", "lost_track") else shownOther < answer.others.size
+  // 답 글자를 사진보다 먼저 둬서 사진이 커도 답은 첫 화면에 보이게 한다
+  Column {
+    Text("“$question”", Modifier.padding(horizontal = Edge), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Spacer(Modifier.height(6.dp))
+    // 서버 답은 여러 문장일 때가 많다. 첫 문장(어디·언제)만 크게, 나머지는 보조 글씨로
+    val cut = text.indexOf(". ")
+    Text(if (cut > 0) text.take(cut + 1) else text, Modifier.padding(horizontal = Edge), style = MaterialTheme.typography.headlineSmall)
+    if (cut > 0) {
+      Spacer(Modifier.height(6.dp))
+      Text(
+          text.drop(cut + 2),
+          Modifier.padding(horizontal = Edge),
+          style = MaterialTheme.typography.bodyLarge,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
+    Spacer(Modifier.height(16.dp))
+    if (expectPhoto) {
+      // 사진이 오기 전에도 자리를 잡아 둔다. 세로 사진은 물건이 가운데 오게 4:3 가로로 잘라 버튼까지 한 화면에 들어오게 한다
+      val ratio = photo?.let { max(it.width.toFloat() / it.height, 4f / 3f) } ?: (4f / 3f)
+      Box(Modifier.fillMaxWidth().aspectRatio(ratio).background(FindColor.MissingSoft)) {
+        if (photo != null) FocusPhoto(photo, box, Modifier.fillMaxSize())
+        Badge(label, fg, bg, Modifier.align(Alignment.BottomStart).padding(12.dp))
       }
+    } else {
+      Badge(label, fg, bg, Modifier.padding(horizontal = Edge))
+    }
+    Spacer(Modifier.height(16.dp))
+    Row(Modifier.padding(horizontal = Edge), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+      OutlinedButton(
+          onClick = onReplay,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface),
+          modifier = Modifier.weight(1f).height(48.dp),
+      ) {
+        Icon(Icons.Filled.Replay, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(6.dp))
+        Text("다시 듣기")
+      }
+      if (showsRecord) Button(onClick = onNotMine, modifier = Modifier.weight(1f).height(48.dp)) { Text("내 거 아니야") }
+      else Spacer(Modifier.weight(1f))
+    }
+  }
+}
+
+/**
+ * 내려놓은 순간 사진. 물건(box)이 가운데 오게 잘라 그리고, 초점 브래킷이 바깥에서 물건으로 좁혀 들어오며 잠긴다.
+ * box는 원본 사진 기준 0..1 (x1, y1, x2, y2).
+ */
+@Composable
+private fun FocusPhoto(bmp: ImageBitmap, box: FloatArray?, modifier: Modifier = Modifier) {
+  val lock = remember { Animatable(0f) }
+  LaunchedEffect(bmp) {
+    lock.snapTo(0f)
+    lock.animateTo(1f, tween(480, easing = FastOutSlowInEasing))
+  }
+  Canvas(modifier.semantics { contentDescription = "내려놓은 순간 사진" }) {
+    if (size.minDimension <= 0f) return@Canvas
+    val iw = bmp.width.toFloat()
+    val ih = bmp.height.toFloat()
+    val s = max(size.width / iw, size.height / ih)
+    val cw = size.width / s // 화면에 보일 원본 영역
+    val ch = size.height / s
+    val cx = box?.let { (it[0] + it[2]) / 2 * iw } ?: (iw / 2)
+    val cy = box?.let { (it[1] + it[3]) / 2 * ih } ?: (ih / 2)
+    val left = (cx - cw / 2).coerceIn(0f, (iw - cw).coerceAtLeast(0f))
+    val top = (cy - ch / 2).coerceIn(0f, (ih - ch).coerceAtLeast(0f))
+    drawImage(
+        bmp,
+        srcOffset = IntOffset(left.toInt(), top.toInt()),
+        srcSize = IntSize(cw.toInt(), ch.toInt()),
+        dstSize = IntSize(size.width.toInt(), size.height.toInt()),
+        filterQuality = FilterQuality.Medium,
+    )
+    if (box == null) return@Canvas
+    val p = lock.value
+    val out = (1f - p) * 28.dp.toPx() // 잠기기 전에는 바깥으로 벌어져 있다
+    val x1 = (box[0] * iw - left) * s - out
+    val y1 = (box[1] * ih - top) * s - out
+    val x2 = (box[2] * iw - left) * s + out
+    val y2 = (box[3] * ih - top) * s + out
+    val len = min(22.dp.toPx(), min(x2 - x1, y2 - y1) * 0.35f)
+    fun corner(x: Float, y: Float, dx: Float, dy: Float, color: Color, w: Float) {
+      drawLine(color, Offset(x, y), Offset(x + dx * len, y), w, StrokeCap.Square)
+      drawLine(color, Offset(x, y), Offset(x, y + dy * len), w, StrokeCap.Square)
+    }
+    for ((color, w) in listOf(Color.Black.copy(alpha = 0.35f * p) to 7.dp.toPx(), FindColor.Marigold.copy(alpha = p) to 3.5.dp.toPx())) {
+      corner(x1, y1, 1f, 1f, color, w)
+      corner(x2, y1, -1f, 1f, color, w)
+      corner(x1, y2, 1f, -1f, color, w)
+      corner(x2, y2, -1f, -1f, color, w)
     }
   }
 }
@@ -515,7 +610,7 @@ private fun BottomBar(
     onMic: () -> Unit,
 ) {
   Column(
-      Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 12.dp),
+      Modifier.fillMaxWidth().padding(horizontal = Edge).padding(bottom = 12.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
   ) {
     AnimatedVisibility(visible = typing) {
@@ -559,12 +654,12 @@ private fun MicButton(listening: Boolean, enabled: Boolean, onClick: () -> Unit)
   val ring by
       rememberInfiniteTransition(label = "mic")
           .animateFloat(0f, 1f, infiniteRepeatable(tween(1400, easing = LinearEasing), RepeatMode.Restart), label = "ring")
-  Box(Modifier.size(128.dp), contentAlignment = Alignment.Center) {
+  Box(Modifier.size(120.dp), contentAlignment = Alignment.Center) {
     if (listening) {
       // 퍼져 나가는 물결 두 겹
       for (offset in listOf(0f, 0.5f)) {
         val p = (ring + offset) % 1f
-        Box(Modifier.size(84.dp).scale(1f + p * 0.5f).clip(CircleShape).background(FindColor.Accent.copy(alpha = (1f - p) * 0.25f)))
+        Box(Modifier.size(80.dp).scale(1f + p * 0.5f).clip(CircleShape).background(FindColor.Marigold.copy(alpha = (1f - p) * 0.4f)))
       }
     }
     Button(
@@ -574,13 +669,15 @@ private fun MicButton(listening: Boolean, enabled: Boolean, onClick: () -> Unit)
         contentPadding = ButtonDefaults.TextButtonContentPadding,
         colors =
             ButtonDefaults.buttonColors(
-                containerColor = FindColor.Accent,
-                disabledContainerColor = FindColor.Accent.copy(alpha = if (listening) 1f else 0.45f),
+                containerColor = FindColor.Marigold,
+                contentColor = FindColor.Ink,
+                disabledContainerColor = FindColor.Marigold.copy(alpha = if (listening) 1f else 0.5f),
+                disabledContentColor = FindColor.Ink,
             ),
-        modifier = Modifier.size(84.dp).semantics { contentDescription = "말로 묻기" },
+        modifier = Modifier.size(80.dp).semantics { contentDescription = "말로 묻기" },
     ) {
-      if (!enabled && !listening) CircularProgressIndicator(Modifier.size(28.dp), color = Color.White, strokeWidth = 3.dp)
-      else Icon(Icons.Filled.Mic, contentDescription = null, modifier = Modifier.size(38.dp), tint = Color.White)
+      if (!enabled && !listening) CircularProgressIndicator(Modifier.size(28.dp), color = FindColor.Ink, strokeWidth = 3.dp)
+      else Icon(Icons.Filled.Mic, contentDescription = null, modifier = Modifier.size(36.dp))
     }
   }
 }

@@ -108,6 +108,7 @@ fun CameraAccessScaffold(
   val lightBars = !(showGlasses && uiState.isRegistered)
   LaunchedEffect(lightBars) {
     activity?.window?.let { w ->
+      w.isNavigationBarContrastEnforced = false // 3버튼 내비게이션 바에 흰 막을 깔지 않는다
       WindowCompat.getInsetsController(w, w.decorView).apply {
         isAppearanceLightStatusBars = lightBars
         isAppearanceLightNavigationBars = lightBars
@@ -123,85 +124,87 @@ fun CameraAccessScaffold(
     }
   }
 
-  Surface(modifier = modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-    Box(modifier = Modifier.fillMaxSize()) {
-      FindTheme { FindScreen(glasses = status, onOpenGlasses = { showGlasses = true }) }
+  FindTheme {
+    Surface(modifier = modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+      Box(modifier = Modifier.fillMaxSize()) {
+        FindScreen(glasses = status, onOpenGlasses = { showGlasses = true })
 
-      if (showGlasses) {
-        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-          Box(Modifier.fillMaxSize()) {
-            if (cameraViewModel != null) {
-              CameraScreen(
-                  wearablesViewModel = viewModel,
-                  onRequestWearablesPermission = onRequestWearablesPermission,
-                  onRequestRecordAudioPermission = onRequestRecordAudioPermission,
-                  cameraViewModel = cameraViewModel,
-              )
-            } else {
-              HomeScreen(viewModel = viewModel)
-            }
-            Surface(
-                onClick = { showGlasses = false },
-                shape = RoundedCornerShape(50),
-                color = Color.Black.copy(alpha = 0.55f),
-                contentColor = Color.White,
-                modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 14.dp),
-            ) {
-              Row(Modifier.padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("물건 찾기")
+        if (showGlasses) {
+          Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Box(Modifier.fillMaxSize()) {
+              if (cameraViewModel != null) {
+                CameraScreen(
+                    wearablesViewModel = viewModel,
+                    onRequestWearablesPermission = onRequestWearablesPermission,
+                    onRequestRecordAudioPermission = onRequestRecordAudioPermission,
+                    cameraViewModel = cameraViewModel,
+                )
+              } else {
+                HomeScreen(viewModel = viewModel)
+              }
+              Surface(
+                  onClick = { showGlasses = false },
+                  shape = RoundedCornerShape(50),
+                  color = Color.Black.copy(alpha = 0.55f),
+                  contentColor = Color.White,
+                  modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 14.dp),
+              ) {
+                Row(Modifier.padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                  Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Spacer(Modifier.width(6.dp))
+                  Text("물건 찾기")
+                }
               }
             }
           }
         }
-      }
 
-      SnackbarHost(
-          hostState = snackbarHostState,
-          modifier =
-              Modifier.align(Alignment.BottomCenter)
-                  .navigationBarsPadding()
-                  .padding(horizontal = 16.dp, vertical = 32.dp),
-          snackbar = { data ->
-            Snackbar(
-                shape = RoundedCornerShape(24.dp),
-                containerColor = MaterialTheme.colorScheme.errorContainer,
-                contentColor = MaterialTheme.colorScheme.onErrorContainer,
-            ) {
-              Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Default.Error,
-                    contentDescription = stringResource(R.string.scaffold_error_icon_description),
-                    tint = MaterialTheme.colorScheme.error,
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(data.visuals.message)
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier =
+                Modifier.align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 32.dp),
+            snackbar = { data ->
+              Snackbar(
+                  shape = RoundedCornerShape(24.dp),
+                  containerColor = MaterialTheme.colorScheme.errorContainer,
+                  contentColor = MaterialTheme.colorScheme.onErrorContainer,
+              ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                  Icon(
+                      imageVector = Icons.Default.Error,
+                      contentDescription = stringResource(R.string.scaffold_error_icon_description),
+                      tint = MaterialTheme.colorScheme.error,
+                  )
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text(data.visuals.message)
+                }
               }
-            }
-          },
-      )
+            },
+        )
 
-      if (BuildConfig.DEBUG && showGlasses) {
-        FloatingActionButton(
-            onClick = { viewModel.showDebugMenu() },
-            modifier = Modifier.align(Alignment.CenterEnd),
-            containerColor = AppColor.DeepBlue,
-            contentColor = Color.White,
-        ) {
-          Icon(
-              Icons.Default.BugReport,
-              contentDescription = stringResource(R.string.debug_menu_description),
-          )
-        }
-
-        if (uiState.isDebugMenuVisible) {
-          ModalBottomSheet(
-              onDismissRequest = { viewModel.hideDebugMenu() },
-              sheetState = bottomSheetState,
-              modifier = Modifier.fillMaxSize(),
+        if (BuildConfig.DEBUG && showGlasses) {
+          FloatingActionButton(
+              onClick = { viewModel.showDebugMenu() },
+              modifier = Modifier.align(Alignment.CenterEnd),
+              containerColor = FindColor.Ink,
+              contentColor = FindColor.Fog,
           ) {
-            MockDeviceKitScreen(modifier = Modifier.fillMaxSize())
+            Icon(
+                Icons.Default.BugReport,
+                contentDescription = stringResource(R.string.debug_menu_description),
+            )
+          }
+
+          if (uiState.isDebugMenuVisible) {
+            ModalBottomSheet(
+                onDismissRequest = { viewModel.hideDebugMenu() },
+                sheetState = bottomSheetState,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+              MockDeviceKitScreen(modifier = Modifier.fillMaxSize())
+            }
           }
         }
       }

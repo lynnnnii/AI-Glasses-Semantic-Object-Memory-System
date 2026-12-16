@@ -9,14 +9,14 @@
     <string name="debug_menu_description" description="Content description for the debug menu button">Debug menu</string>
 
     <!-- Home Screen -->
-    <string name="register_button_title" description="Connect App">Connect my glasses</string>
-    <string name="home_redirect_message" description="Redirect message">You\'ll be redirected to the Meta AI app to confirm your connection.</string>
-    <string name="home_tip_session_title" description="Tip title about starting a session">Start a session</string>
-    <string name="home_tip_session" description="Tip about starting a session">Connect to your glasses to get started.</string>
-    <string name="home_tip_preview_title" description="Tip title about preview">Start preview</string>
-    <string name="home_tip_preview" description="Tip about preview">See the live camera feed from your glasses.</string>
-    <string name="home_tip_capture_title" description="Tip title about capture">Capture</string>
-    <string name="home_tip_capture" description="Tip about capture">Take photos and record video with audio.</string>
+    <string name="register_button_title" description="Connect App">안경 연결하기</string>
+    <string name="home_redirect_message" description="Redirect message">Meta AI 앱으로 넘어가 연결을 확인해요.</string>
+    <string name="home_tip_session_title" description="Tip title about starting a session">안경을 연결해요</string>
+    <string name="home_tip_session" description="Tip about starting a session">연결해 두면 안경이 보는 장면을 이 폰이 받아요.</string>
+    <string name="home_tip_preview_title" description="Tip title about preview">물건을 내려놓기만 하세요</string>
+    <string name="home_tip_preview" description="Tip about preview">내려놓는 순간을 알아채고 사진으로 기억해요.</string>
+    <string name="home_tip_capture_title" description="Tip title about capture">나중에 물어보세요</string>
+    <string name="home_tip_capture" description="Tip about capture">“내 지갑 어디 있어?” 하면 그 사진과 장소를 알려 드려요.</string>
     <string name="error_activity_unavailable" description="Error shown when registration is tapped but no activity is available">Can\'t open right now. Try again.</string>
 
     <!-- Camera Screen -->
