@@ -3,6 +3,7 @@
 // 모델: assets/best.onnx
 //   입력  images  [1, 3, 640, 640]  RGB, 0~1, 레터박스(회색 114 패딩)
 //   출력  output0 [1, 300, 6]       x1, y1, x2, y2, score, class (640 입력 좌표, NMS 불필요)
+//         feat_p3 [1, 64, 80, 80], feat_p4 [1, 128, 40, 40]  탐지 헤드 입력 특징 (외형 벡터용, Appearance.kt)
 // 클래스 이름은 ONNX 메타데이터("names")에서 읽는다.
 
 package com.meta.wearable.dat.externalsampleapps.cameraaccess.detect
@@ -14,6 +15,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.RectF
 import android.os.SystemClock
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.placement.Appearance
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -52,6 +54,14 @@ class YoloDetector(context: Context, modelAsset: String = "best.onnx") : AutoClo
   // 패딩(회색) 영역은 프레임 크기가 같으면 그대로이므로, 크기가 바뀔 때만 다시 채운다.
   private var lastNw = -1
   private var lastNh = -1
+
+  // 외형 특징 (넥 출력 P3, P4). 매 프레임 덮어쓴다.
+  private val p3 = FloatArray(Appearance.P3_C * Appearance.P3_S * Appearance.P3_S)
+  private val p4 = FloatArray(Appearance.P4_C * Appearance.P4_S * Appearance.P4_S)
+  private var hasFeatures = false
+  private var lastR = 1f
+  private var lastPadX = 0
+  private var lastPadY = 0
 
   init {
     val bytes = context.assets.open(modelAsset).use { it.readBytes() }
@@ -126,6 +136,19 @@ class YoloDetector(context: Context, modelAsset: String = "best.onnx") : AutoClo
         .use { tensor ->
           session.run(mapOf(inputName to tensor)).use { out ->
             t2 = SystemClock.elapsedRealtimeNanos()
+            // 외형 특징 (모델에 추가 출력이 있을 때만). 다음 프레임 전까지 embed()에서 쓴다.
+            val f3 = out.get("feat_p3").orElse(null) as? OnnxTensor
+            val f4 = out.get("feat_p4").orElse(null) as? OnnxTensor
+            if (f3 != null && f4 != null) {
+              f3.floatBuffer.get(p3)
+              f4.floatBuffer.get(p4)
+              hasFeatures = true
+            } else {
+              hasFeatures = false
+            }
+            lastR = r
+            lastPadX = padX
+            lastPadY = padY
             @Suppress("UNCHECKED_CAST") val rows = (out[0].value as Array<Array<FloatArray>>)[0]
             for (d in rows) {
               val score = d[4]
@@ -154,6 +177,23 @@ class YoloDetector(context: Context, modelAsset: String = "best.onnx") : AutoClo
         preMs = (t1 - t0) / 1e6f,
         inferenceMs = (t2 - t1) / 1e6f,
         postMs = (t3 - t2) / 1e6f,
+    )
+  }
+
+  /**
+   * 마지막 detect()한 프레임에서 [box](그 비트맵의 픽셀 좌표) 영역의 외형 벡터 (192차원, 길이 1).
+   * 모델에 특징 출력이 없으면 null.
+   */
+  @Synchronized
+  fun embed(box: RectF): FloatArray? {
+    if (!hasFeatures) return null
+    return Appearance.embed(
+        p3,
+        p4,
+        box.left * lastR + lastPadX,
+        box.top * lastR + lastPadY,
+        box.right * lastR + lastPadX,
+        box.bottom * lastR + lastPadY,
     )
   }
 
