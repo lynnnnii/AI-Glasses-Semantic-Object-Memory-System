@@ -53,6 +53,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 |---|---|
 | `app/src/main/assets/best.onnx` | 파인튜닝한 YOLO26n (end2end, 입력 640×640, 출력 [1,300,6]) |
 | `app/src/main/assets/hand_landmarker.task` | MediaPipe Hand Landmarker 모델 |
+| `app/src/main/assets/best_rect.onnx`, `best_roi.onnx` (선택, 커밋 안 함) | 팀 내부 가중치로 `tools/export_v2.py`가 만드는 v2 탐지 모델 (672×384 직사각형 입력, 손 주변 확대용). 없으면 `best.onnx`로 탐지하고 확대 탐지는 꺼집니다 |
 
 ## 사용 방법
 

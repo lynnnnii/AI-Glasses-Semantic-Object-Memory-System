@@ -487,7 +487,13 @@ class CameraViewModel(
       val app = getApplication<Application>()
       val det =
           try {
-            YoloDetector(app, "best_rect.onnx").also { detector = it }
+            // best_rect.onnx는 팀 내부 가중치라 커밋하지 않는다 (tools/export_v2.py로 생성). 없으면 레포의 best.onnx(640x640)로 돈다
+            runCatching { YoloDetector(app, "best_rect.onnx") }
+                .getOrElse {
+                  Log.w(TAG, "best_rect.onnx 없음, best.onnx로 대신 탐지: ${it.message}")
+                  YoloDetector(app, "best.onnx")
+                }
+                .also { detector = it }
           } catch (e: Exception) {
             Log.e(TAG, "YOLO model load failed", e)
             _detectorError.value = "모델 로드 실패: ${e.message}"
