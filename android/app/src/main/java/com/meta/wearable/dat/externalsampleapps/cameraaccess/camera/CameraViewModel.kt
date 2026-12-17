@@ -205,19 +205,6 @@ class CameraViewModel(
         EventUploader(application, it, BuildConfig.EVENT_SERVER_TOKEN, viewModelScope)
       }
 
-  /** 사진 없이 meta만 보내는 이벤트 (PICKED_UP, UNCERTAIN, REIDENTIFIED) */
-  private fun sendWithoutPhoto(e: PlacementDetector.Event) {
-    val up = uploader ?: return
-    val meta = EventMeta.base(e, sessionId, deviceId, EventMeta.epochOffset())
-    viewModelScope.launch(Dispatchers.IO) {
-      try {
-        up.enqueue(meta)
-      } catch (t: Throwable) {
-        Log.e(PLACE_TAG, "event enqueue failed ${e.type} key=${e.key}", t)
-      }
-    }
-  }
-
   /** 안경으로 찍은 고화질 원본을 긴 변 HIRES_MAX_SIDE로 줄인 JPEG (박스·글자 없음) */
   private class HiresPhoto(val jpeg: ByteArray, val width: Int, val height: Int)
 
@@ -335,7 +322,12 @@ class CameraViewModel(
               }
           java.io.File(dir, "$name.json").writeText(json.toString(2))
           path = sendJpg.absolutePath
-          uploader?.enqueue(json, sendJpg)
+          // 서버에는 사진과 놓은 시각만 보낸다 (eventId는 다시 보낼 때 서버가 같은 이벤트를 두 번 저장하지 않게 하는 용도).
+          // 박스·점수 등 나머지는 폰의 json 파일에만 남긴다. 다시 집음·사라짐·다시 찾음은 보내지 않는다
+          uploader?.enqueue(
+              org.json.JSONObject().put("eventId", e.eventId).put("timestampMs", e.releaseMs + offset),
+              sendJpg,
+          )
         }
         // 화면용: 박스를 그린 축소본
         val thumb = Bitmap.createScaledBitmap(bmp, bmp.width / 3, bmp.height / 3, true)
@@ -738,16 +730,13 @@ class CameraViewModel(
             PlacementDetector.EventType.PICKED_UP -> {
               lastStates[e.key] = PlacementDetector.State.HELD
               addLog(PlacementLog(clock(), e.key, e.label, e.type, e.reason, e.handSide, null, 0, null, null))
-              sendWithoutPhoto(e)
             }
             PlacementDetector.EventType.UNCERTAIN -> {
               lastStates[e.key] = PlacementDetector.State.UNCERTAIN
               addLog(PlacementLog(clock(), e.key, e.label, e.type, e.reason, e.handSide, null, 0, null, null))
-              sendWithoutPhoto(e)
             }
             PlacementDetector.EventType.REIDENTIFIED -> {
               addLog(PlacementLog(clock(), e.key, e.label, e.type, e.reason, null, null, 0, null, null))
-              sendWithoutPhoto(e)
             }
           }
         }

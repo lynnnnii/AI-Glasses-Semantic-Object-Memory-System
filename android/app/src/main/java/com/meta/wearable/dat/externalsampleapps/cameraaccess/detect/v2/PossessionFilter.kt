@@ -143,22 +143,25 @@ class PossessionFilter(val cfg: Config = Config()) {
     var touchStartMs = 0L
     var lastTouchMs = 0L
     var releaseStartMs = 0L
-    // 상대속도 규칙: 가장 가까운 손의 손바닥 중심과 물건 중심의 차이 벡터 (화면 좌표라 머리 움직임이 빠진다)
+    // 가장 가까운 손의 거리와 손바닥 중심 (손별 상대속도는 handTrack)
     var handDist = Float.MAX_VALUE
     var palm = Pt(0f, 0f)
-    var relX = 0f
-    var relY = 0f
-    var relMs = 0L
-    var relSpeed = 0f
-    var prevDist = Float.MAX_VALUE
     var holdSinceMs = 0L
     var lastHoldEvidenceMs = 0L
     var holding = false
     var apartFrames = 0
-    var apartDist = 0f
+    /** 이번 프레임에 근거로 쓰는 손들 (손 ID, 손바닥 중심, 물건까지 거리) */
+    var handsNow: List<Triple<Int, Pt, Float>> = emptyList()
+    /** 손 ID → 그 손의 상대 위치·속도 */
+    val handTrack = HashMap<Int, HandTrack>()
+    /** 물건에서 떨어져 나가는 손의 ID */
+    var leavingHand = -1
     val classVotes = HashMap<Int, Float>()
     val classLabels = HashMap<Int, String>()
   }
+
+  /** 손 하나의 손-물건 상대 위치(손바닥 - 물건 중심), 잰 시각, 상대속도, 물건까지 거리 */
+  private class HandTrack(val rx: Float, val ry: Float, val ms: Long, val speed: Float, val dist: Float)
 
   private val mems = ArrayList<Mem>()
   private val records = LinkedHashMap<Int, PlacedRecord>()
@@ -333,6 +336,7 @@ class PossessionFilter(val cfg: Config = Config()) {
     if (rel.isEmpty()) {
       m.contact = -1f
       m.handDist = Float.MAX_VALUE
+      m.handsNow = emptyList()
       if (mv > 0.5f) m.placedUnseen = false
       return when {
         mv < 0f -> floatArrayOf(1f, 1f, g)
@@ -355,6 +359,7 @@ class PossessionFilter(val cfg: Config = Config()) {
       }
     }
     m.handDist = d
+    m.handsNow = rel.map { h -> Triple(h.id, Pt(PALM.map { h.landmarks[it].x }.average().toFloat(), PALM.map { h.landmarks[it].y }.average().toFloat()), tipDistance(h, m.box)) }
     near?.let { h -> m.palm = Pt(PALM.map { h.landmarks[it].x }.average().toFloat(), PALM.map { h.landmarks[it].y }.average().toFloat()) }
     val enter = margin(m.box, cfg.contactMarginRatio, cfg.contactMarginPx)
     val exit = margin(m.box, cfg.releaseMarginRatio, cfg.releaseMarginPx)
@@ -438,45 +443,51 @@ class PossessionFilter(val cfg: Config = Config()) {
     if (!seen) {
       if (nowMs - m.lastSeenMs > 500) {
         m.releaseStartMs = 0L
-        m.relMs = 0L
+        m.handTrack.clear()
       }
       return
     }
     val size = max(m.box.right - m.box.left, m.box.bottom - m.box.top).coerceAtLeast(1f)
-    val handSeen = m.handDist < Float.MAX_VALUE
-    // 손-물건 상대속도 (최근 값과 반씩 섞어 흔들림을 줄인다)
-    var apart = false
-    if (handSeen) {
-      val rx = m.palm.x - cx(m.box)
-      val ry = m.palm.y - cy(m.box)
-      val dt = (nowMs - m.relMs) / 1000f
-      if (m.relMs > 0L && dt in 0.01f..0.6f) {
-        val v = hypot(rx - m.relX, ry - m.relY) / dt
-        m.relSpeed = m.relSpeed * 0.5f + v * 0.5f
-        apart = m.relSpeed > size && m.handDist > m.prevDist
-      } else {
-        m.relSpeed = 0f
+    // 손마다 손-물건 상대속도를 따로 잰다 (최근 값과 반씩 섞어 흔들림을 줄인다).
+    // 한 손으로 쥐고 다른 손을 움직일 때, 움직이는 손 때문에 찍히지 않게 하려는 것
+    val near = size * 0.5f + 12f
+    var anyWith = false // 물건 가까이에서 같이 움직이는(상대속도가 낮은) 손이 있음
+    var leaving = -1 // 가까이 있다가 빠르게 멀어지는 손
+    val ids = HashSet<Int>()
+    for ((id, palm, dist) in m.handsNow) {
+      ids += id
+      val rx = palm.x - cx(m.box)
+      val ry = palm.y - cy(m.box)
+      val t = m.handTrack[id]
+      var speed = -1f
+      var prevDist = Float.MAX_VALUE
+      if (t != null) {
+        val dt = (nowMs - t.ms) / 1000f
+        if (dt in 0.01f..0.6f) speed = t.speed * 0.5f + hypot(rx - t.rx, ry - t.ry) / dt * 0.5f
+        prevDist = t.dist
       }
-      m.relX = rx
-      m.relY = ry
-      m.relMs = nowMs
-      m.prevDist = m.handDist
-    } else {
-      m.relMs = 0L
-      m.prevDist = Float.MAX_VALUE
+      m.handTrack[id] = HandTrack(rx, ry, nowMs, if (speed < 0f) 0f else speed, dist)
+      if (speed < 0f) continue
+      if (dist <= near && speed < size && id != m.leavingHand) anyWith = true
+      if (speed > size && dist > prevDist && prevDist <= near * 2f) leaving = id
     }
-    val nearHand = handSeen && m.handDist <= size * 0.5f + 12f
+    m.handTrack.keys.retainAll(ids)
+    val handSeen = m.handsNow.isNotEmpty()
+    val apart = leaving >= 0 && !anyWith
     val moving = m.speedValid && m.speed > cfg.staticSpeed
-    val holdEvidence = nearHand && m.relSpeed < size && moving
-    if (holdEvidence) {
-      if (m.holdSinceMs == 0L || nowMs - m.lastHoldEvidenceMs > 500) m.holdSinceMs = nowMs
-      m.lastHoldEvidenceMs = nowMs
-      m.holding = true // 근거 한 번이면 (속도를 재려면 손·물건이 연속 2프레임 같이 보여야 하므로 사실상 2프레임)
-      if (m.releaseStartMs > 0L) { // 다시 쥠: 놓기 취소
+    val holdEvidence = anyWith && moving
+    if (holdEvidence || (anyWith && m.holding)) {
+      if (holdEvidence) {
+        if (m.holdSinceMs == 0L || nowMs - m.lastHoldEvidenceMs > 500) m.holdSinceMs = nowMs
+        m.lastHoldEvidenceMs = nowMs
+        m.holding = true // 근거 한 번이면 (속도를 재려면 손·물건이 연속 2프레임 같이 보여야 하므로 사실상 2프레임)
+      }
+      if (m.releaseStartMs > 0L) { // 아직 다른 손이 쥐고 있음 / 다시 쥠: 놓기 취소
         m.releaseStartMs = 0L
         m.candidateId = null
       }
       m.apartFrames = 0
+      m.leavingHand = -1
       return
     }
     if (!m.holding) return
@@ -487,11 +498,11 @@ class PossessionFilter(val cfg: Config = Config()) {
       return
     }
     if (m.releaseStartMs == 0L) {
-      // 벌어지기 시작한 뒤 다시 가까워지지 않으면 이어서 센다
+      // 벌어지기 시작한 뒤, 물건과 같이 있는 손이 없으면 이어서 센다
       m.apartFrames =
           when {
-            m.apartFrames == 0 && apart -> 1.also { m.apartDist = m.handDist }
-            m.apartFrames > 0 && handSeen && m.handDist >= m.apartDist * 0.9f -> m.apartFrames + 1
+            m.apartFrames == 0 && apart -> 1.also { m.leavingHand = leaving }
+            m.apartFrames > 0 && !anyWith -> m.apartFrames + 1
             else -> 0
           }
       if (m.apartFrames < 2 && handSeen) {
@@ -522,6 +533,7 @@ class PossessionFilter(val cfg: Config = Config()) {
     m.holdSinceMs = 0L
     m.releaseStartMs = 0L
     m.apartFrames = 0
+    m.leavingHand = -1
   }
 
   private fun displayState(m: Mem): State =

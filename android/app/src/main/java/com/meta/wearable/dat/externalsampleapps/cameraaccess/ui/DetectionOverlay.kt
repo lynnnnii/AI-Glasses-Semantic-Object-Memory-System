@@ -6,6 +6,7 @@ import android.graphics.PointF
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -131,6 +132,7 @@ fun DetectionPreview(cameraViewModel: CameraViewModel, modifier: Modifier = Modi
   var v2On by remember { mutableStateOf(cameraViewModel.useV2) }
   var saveOn by remember { mutableStateOf(cameraViewModel.powerSave) }
   var zoomOn by remember { mutableStateOf(cameraViewModel.handZoom) }
+  var infoOpen by remember { mutableStateOf(false) }
 
   Box(modifier = modifier) {
     frame?.let { f ->
@@ -227,7 +229,7 @@ fun DetectionPreview(cameraViewModel: CameraViewModel, modifier: Modifier = Modi
         Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 12.dp, bottom = 120.dp),
     )
 
-    // 정보 패널 (상단 바 아래)
+    // 정보 패널 (상단 바 아래). 기본은 접어 두고 처리 속도만 보인다. 누르면 펼침
     Column(
         modifier =
             Modifier.align(Alignment.TopStart)
@@ -235,11 +237,19 @@ fun DetectionPreview(cameraViewModel: CameraViewModel, modifier: Modifier = Modi
                 .padding(start = 12.dp, top = 64.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color.Black.copy(alpha = 0.55f))
+                .clickable { infoOpen = !infoOpen }
                 .padding(10.dp)
-                .width(250.dp),
+                .width(if (infoOpen) 250.dp else 130.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
       val small = 13.sp
+      Text(
+          if (infoOpen) "▴ 접기" else "▾ 정보 · %.1f fps".format(frame?.detectFps ?: 0f),
+          color = Color.White,
+          fontSize = small,
+          fontWeight = FontWeight.Bold,
+      )
+      if (!infoOpen) return@Column
       if (error != null) {
         Text(error!!, color = Color(0xFFFF5252), fontSize = small)
       }

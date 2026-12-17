@@ -511,6 +511,24 @@ class PossessionFilterTest {
     assertTrue("헛 PICKED_UP 없음: ${r.events}", r.events.none { it.type == EventType.PICKED_UP })
   }
 
+  /** 왼손으로 폰을 쥐고 같이 움직이는데, 오른손이 폰 옆에서 빠르게 멀어짐. 아직 왼손이 쥐고 있으니 찍으면 안 된다 */
+  @Test
+  fun otherHandLeavingWhileOneHandHoldsIsNotPlaced() {
+    val r = Run()
+    var x = 250f
+    repeat(3) { r.step(listOf(phone(1, x, 600f)), listOf(hand(1, x, 600f, "왼손"), hand(2, x + 30f, 600f))) }
+    repeat(8) { i ->
+      x += 15f
+      // 왼손은 폰과 같이, 오른손은 폰에서 빠르게 멀어짐
+      r.step(listOf(phone(1, x, 600f)), listOf(hand(1, x, 600f, "왼손"), hand(2, x + 30f + (i + 1) * 40f, 600f)))
+    }
+    assertTrue("한 손이 쥐고 있으면 안 찍힘: ${r.events}", r.events.none { it.type == EventType.PLACED })
+    assertTrue("촬영도 시작 안 함: ${r.candidates}", r.candidates.isEmpty())
+    // 왼손까지 떼면 찍힌다
+    repeat(6) { i -> r.step(listOf(phone(1, x, 600f)), listOf(hand(1, x - 30f - (i + 1) * 40f, 600f, "왼손"))) }
+    assertEquals(1, r.events.count { it.type == EventType.PLACED })
+  }
+
   @Test
   fun candidateComesBeforePlaced() {
     val r = Run()
