@@ -38,7 +38,7 @@ data class TrackedHand(
 
 data class HandResult(val hands: List<TrackedHand>, val inferenceMs: Float)
 
-class HandTracker(context: Context, modelAsset: String = "hand_landmarker.task") : AutoCloseable {
+class HandTracker(context: Context, modelAsset: String = "hand_landmarker.task", gpu: Boolean = false) : AutoCloseable {
   companion object {
     /** 손 관절 연결선 (MediaPipe 표준 21점 구조) */
     val CONNECTIONS =
@@ -67,15 +67,19 @@ class HandTracker(context: Context, modelAsset: String = "hand_landmarker.task")
   private var lastTimestampMs = 0L
 
   init {
-    val base = BaseOptions.builder().setModelAssetPath(modelAsset).build()
+    val base =
+        BaseOptions.builder()
+            .setModelAssetPath(modelAsset)
+            .apply { if (gpu) setDelegate(com.google.mediapipe.tasks.core.Delegate.GPU) }
+            .build()
     val options =
         HandLandmarker.HandLandmarkerOptions.builder()
             .setBaseOptions(base)
             .setRunningMode(RunningMode.VIDEO)
             .setNumHands(MAX_HANDS)
-            .setMinHandDetectionConfidence(0.5f)
-            .setMinHandPresenceConfidence(0.5f)
-            .setMinTrackingConfidence(0.5f)
+            .setMinHandDetectionConfidence(0.3f)
+            .setMinHandPresenceConfidence(0.3f)
+            .setMinTrackingConfidence(0.3f)
             .build()
     landmarker = HandLandmarker.createFromOptions(context, options)
   }

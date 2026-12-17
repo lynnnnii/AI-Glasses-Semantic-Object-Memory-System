@@ -86,6 +86,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -135,7 +136,7 @@ data class GlassesStatus(val title: String, val detail: String, val action: Stri
 private enum class Phase { Idle, Listening, Thinking, Answer, Error }
 
 @Composable
-fun FindScreen(glasses: GlassesStatus, onOpenGlasses: () -> Unit, modifier: Modifier = Modifier) {
+fun FindScreen(glasses: GlassesStatus, onOpenGlasses: () -> Unit, onOpenEnroll: () -> Unit, modifier: Modifier = Modifier) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   val deviceId = remember { EventMeta.deviceId(context) }
@@ -299,6 +300,7 @@ fun FindScreen(glasses: GlassesStatus, onOpenGlasses: () -> Unit, modifier: Modi
   ) {
     Row(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 14.dp).height(40.dp), verticalAlignment = Alignment.CenterVertically) {
       Text("어디뒀지", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+      TextButton(onClick = onOpenEnroll) { Text("내 물건") }
       // 기록 중이면 할 일이 없으니 작게, 아니면 아래 배너로 켜는 버튼을 보여 준다
       if (glasses.recording) GlassesPill(glasses, onOpenGlasses)
     }

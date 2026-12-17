@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<!--
+  label.html - 녹화 영상에 '물건을 내려놓은 순간'을 표시해 JSON으로 저장한다. 브라우저로 이 파일을 열면 된다 (인터넷 필요 없음).
+  키: Space 재생/멈춤 · ←/→ 1초 · ,/. 한 프레임 · 1 휴대폰 · 2 지갑 · P 놓은 순간 표시 · Z 마지막 표시 지우기 · S 저장
+  놓은 순간 = 물건이 바닥·책상에 닿고 손이 떨어지기 시작한 프레임. 주머니·가방에 넣기, 건네기는 표시하지 않는다.
+  저장한 JSON과 앱 logs/*_events.csv를 tools/eval.py에 넣으면 v1/v2 점수가 나온다.
+-->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>내려놓기 라벨</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 16px; background: #10162a; color: #eef; }
+  video { max-height: 70vh; max-width: 100%; background: #000; display: block; margin: 8px 0; }
+  button, select, input { font-size: 14px; }
+  #cls { font-weight: bold; color: #f6b93b; }
+  li { cursor: pointer; margin: 2px 0; }
+  li:hover { color: #f6b93b; }
+  .k { display: inline-block; border: 1px solid #889; border-radius: 4px; padding: 0 5px; margin: 0 2px; }
+</style>
+</head>
+<body>
+<input type="file" id="file" accept="video/*">
+<label>속도 <select id="rate"><option>0.5</option><option selected>1</option><option>1.5</option><option>2</option></select></label>
+<button id="save">JSON 저장 (S)</button>
+<div>지금 종류: <span id="cls">smartphone</span> · 시각 <span id="now">0.00</span>초 ·
+  <span class="k">Space</span>재생 <span class="k">←→</span>1초 <span class="k">,.</span>1프레임
+  <span class="k">1</span>휴대폰 <span class="k">2</span>지갑 <span class="k">P</span>표시 <span class="k">Z</span>지우기</div>
+<video id="v" controls></video>
+<ol id="list"></ol>
+<script>
+const v = document.getElementById('v');
+const list = document.getElementById('list');
+let name = '', cls = 'smartphone', marks = [];
+
+document.getElementById('file').onchange = e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  name = f.name;
+  v.src = URL.createObjectURL(f);
+  let saved = null;
+  try { saved = localStorage.getItem('label:' + name); } catch (_) {} // 실수로 창을 닫아도 이어서
+  marks = saved ? JSON.parse(saved) : [];
+  draw();
+};
+document.getElementById('rate').onchange = e => v.playbackRate = +e.target.value;
+document.getElementById('save').onclick = save;
+v.ontimeupdate = () => document.getElementById('now').textContent = v.currentTime.toFixed(2);
+
+function draw() {
+  marks.sort((a, b) => a.t - b.t);
+  list.innerHTML = '';
+  for (const m of marks) {
+    const li = document.createElement('li');
+    li.textContent = `${m.t.toFixed(2)}초 ${m.cls}  (클릭: 이동, 더블클릭: 지우기)`;
+    li.onclick = () => v.currentTime = m.t;
+    li.ondblclick = () => { marks = marks.filter(x => x !== m); draw(); };
+    list.appendChild(li);
+  }
+  try { if (name) localStorage.setItem('label:' + name, JSON.stringify(marks)); } catch (_) {}
+}
+
+function save() {
+  const out = { video: name, duration: v.duration || 0, placements: marks };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 2)], { type: 'application/json' }));
+  a.download = name.replace(/\.[^.]+$/, '') + '_labels.json';
+  a.click();
+}
+
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+  const k = e.key.toLowerCase();
+  if (k === ' ') { v.paused ? v.play() : v.pause(); }
+  else if (k === 'arrowleft') v.currentTime -= 1;
+  else if (k === 'arrowright') v.currentTime += 1;
+  else if (k === ',') { v.pause(); v.currentTime -= 1 / 15; }
+  else if (k === '.') { v.pause(); v.currentTime += 1 / 15; }
+  else if (k === '1') cls = 'smartphone';
+  else if (k === '2') cls = 'wallet';
+  else if (k === 'p') { marks.push({ t: +v.currentTime.toFixed(3), cls }); draw(); }
+  else if (k === 'z') { marks.pop(); draw(); }
+  else if (k === 's') save();
+  else return;
+  e.preventDefault();
+  document.getElementById('cls').textContent = cls;
+});
+</script>
+</body>
+</html>

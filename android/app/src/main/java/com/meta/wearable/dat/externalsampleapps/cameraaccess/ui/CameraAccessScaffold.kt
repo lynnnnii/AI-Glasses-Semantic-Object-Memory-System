@@ -20,6 +20,7 @@
 // 이 앱에서는 물건 찾기(FindScreen)가 메인 화면이다. 안경 연결(HomeScreen)과 카메라 미리보기(CameraScreen)는
 // 찾기 화면 위쪽 안경 카드의 버튼으로 여는 보조 화면이고, 뒤로 가기나 "물건 찾기" 버튼으로 닫는다.
 // 미리보기를 닫아도 기록(탐지·전송)은 CameraViewModel(액티비티 범위)에서 계속 돈다.
+// 내 물건 등록(EnrollScreen)은 찾기 화면 위쪽 "내 물건" 버튼으로 연다.
 //
 // The scaffold also provides a debug menu (in DEBUG builds) that gives access to
 // MockDeviceKitScreen for testing DAT functionality without physical devices.
@@ -88,6 +89,7 @@ fun CameraAccessScaffold(
   val snackbarHostState = remember { SnackbarHostState() }
   val bottomSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   var showGlasses by remember { mutableStateOf(false) }
+  var showEnroll by remember { mutableStateOf(false) }
   val activity = LocalActivity.current
   // CameraScreen과 같은 인스턴스 (액티비티 범위). 연결된 뒤에만 만든다
   val cameraViewModel: CameraViewModel? =
@@ -104,6 +106,7 @@ fun CameraAccessScaffold(
   val status = glassesStatus(uiState.isRegistered, uiState.hasActiveDevice, cameraUi)
 
   BackHandler(enabled = showGlasses) { showGlasses = false }
+  BackHandler(enabled = showEnroll) { showEnroll = false }
   // 찾기 화면은 밝은 바탕이라 상태 표시줄 아이콘을 어둡게, 카메라 화면에서는 밝게
   val lightBars = !(showGlasses && uiState.isRegistered)
   LaunchedEffect(lightBars) {
@@ -127,7 +130,14 @@ fun CameraAccessScaffold(
   FindTheme {
     Surface(modifier = modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
       Box(modifier = Modifier.fillMaxSize()) {
-        FindScreen(glasses = status, onOpenGlasses = { showGlasses = true })
+        FindScreen(glasses = status, onOpenGlasses = { showGlasses = true }, onOpenEnroll = { showEnroll = true })
+
+        // Surface가 터치를 막아 아래 찾기 화면으로 넘어가지 않게 한다
+        if (showEnroll) {
+          Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            EnrollScreen(onClose = { showEnroll = false })
+          }
+        }
 
         if (showGlasses) {
           Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
