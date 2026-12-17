@@ -67,7 +67,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
    ```bash
    adb pull /sdcard/Android/data/com.aiglasses.yolotest/files/keyframes ./keyframes
    adb logcat -s Placement:*    # 상태 변화, PLACED / PICKED_UP / UNCERTAIN / REIDENTIFIED, 재식별 후보 유사도
-   adb logcat -s EventUpload:*  # 서버 전송 결과 (성공, 재전송 대기, 거절)
+   adb logcat -s EventUpload:*  # 시작 때 서버 health, 전송 결과 (성공, 재전송 대기, 거절)
    ```
 
 ## 구조
@@ -123,12 +123,36 @@ HELD 중 오래 안 보임 · 손 없이 계속 움직임 ─▶ UNCERTAIN (가�
 | `UNCERTAIN` | 놓았는지 알 수 없을 때 | `meta`만 |
 | `REIDENTIFIED` | 기억 목록의 물체를 다시 봤을 때 | `meta`만 |
 
-- `meta`는 기존 키프레임 JSON 필드에 `eventId`(이벤트마다 UUID), `sessionId`(앱을 켤 때마다 UUID),
+- `meta`는 기존 키프레임 JSON 필드에 `eventId`(이벤트마다 UUID), `deviceId`(폰마다 고정 UUID), `sessionId`(앱을 켤 때마다 UUID),
   `releaseEpochMs`·`confirmEpochMs`(Unix ms), `appearance`(192차원 외형 벡터, 없으면 뺌), `confidence`(YOLO 원래 점수)를 더한 것입니다.
   사진 없는 이벤트는 `releaseEpochMs`와 `box`·`scores` 등 키프레임 필드를 넣지 않습니다.
 - 보낼 이벤트는 먼저 앱 내부 `outbox/`에 적고, 성공하면 지웁니다. 연결 실패·5xx·401/403은 같은 `eventId`로 순서대로 다시 보내고
   (2초부터 최대 1분 간격), 앱을 다시 켜도 남은 것부터 보냅니다. 422 등 다른 4xx는 `outbox/rejected/`로 옮깁니다.
 - 키프레임을 고르지 못한 `PLACED`(물체가 보이는 프레임이 없음)는 서버가 사진을 필수로 받으므로 보내지 않습니다.
+
+#### PLACED 사진: 안경 고화질 원본
+
+`PLACED`가 확정되는 순간 안경으로 고화질 사진을 한 장 찍어(`Stream.capturePhoto`) `keyframe`으로 보냅니다.
+서버가 이 사진 전체에서 물건을 찾고 외형 벡터를 만듭니다 (서버 담당 문서 "폰→서버 전송 형식 변경 계획").
+
+- 사진: 긴 변 2000px로 줄인 원본 JPEG (박스·글자 없음). 앱 `keyframes/`에 `<이름>_hires.jpg`로도 남깁니다.
+- `timestampMs`: 놓은 시각(Unix ms, `releaseEpochMs`와 같은 값).
+- `box`, `imageSize`: 스트림 박스를 고화질 해상도 비율로 늘린 값과 고화질 사진 크기. 서버는 힌트로만 씁니다.
+  스트림 원래 값은 `streamBox`, `streamImageSize`로 같이 보냅니다 (변환 확인용).
+- 사진을 못 찍었거나(촬영 실패, 10초 초과) 가로·세로 방향이 달라 박스를 옮길 수 없으면, 지금까지처럼 스트림 프레임과 스트림 박스를 보냅니다.
+- 서버 새 형식이 반영되기 전에도 받도록 기존 필드(`label`, `objectKey`, `sessionId` 등)는 그대로 둡니다.
+
+PLACED `meta` 예 (값은 예시):
+
+```json
+{"event": "PLACED", "label": "wallet", "objectKey": 3, "trackId": 41,
+ "eventId": "0b6f…", "deviceId": "5d2e…", "sessionId": "9a1c…", "timestampMs": 1765860000000,
+ "releaseEpochMs": 1765860000000, "confirmEpochMs": 1765860000760,
+ "box": [678.6, 1180.6, 884.0, 1371.4], "imageSize": [1500, 2000],
+ "streamBox": [228.0, 528.9, 297.0, 614.4], "streamImageSize": [504, 896],
+ "confidence": 0.81, "appearance": [/* 192개 */], "hand": "right", "visibleAtConfirm": true,
+ "reason": "…", "releaseToConfirmMs": 760, "frameAfterReleaseMs": 120, "candidates": 9, "scores": {…}}
+```
 
 나머지 파일(연결, 세션, 스트리밍, 녹화 화면 등)은 Meta 샘플 앱 기반입니다.
 

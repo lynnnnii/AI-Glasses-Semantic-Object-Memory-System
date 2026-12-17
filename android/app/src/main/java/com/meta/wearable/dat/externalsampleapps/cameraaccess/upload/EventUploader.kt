@@ -43,14 +43,18 @@ class EventUploader(
     private const val MAX_KEYFRAME_BYTES = 5L * 1024 * 1024
   }
 
-  private val endpoint = baseUrl.trimEnd('/') + "/v1/events"
+  private val base = baseUrl.trimEnd('/')
+  private val endpoint = "$base/v1/events"
   private val outbox = File(context.filesDir, "outbox").apply { mkdirs() }
   private val rejected = File(outbox, "rejected").apply { mkdirs() }
   private val wake = Channel<Unit>(Channel.CONFLATED)
   private var seq = 0
 
   init {
-    scope.launch(Dispatchers.IO) { run() }
+    scope.launch(Dispatchers.IO) {
+      logHealth()
+      run()
+    }
   }
 
   /**
@@ -97,6 +101,24 @@ class EventUploader(
           backoff = (backoff * 2).coerceAtMost(RETRY_MAX_MS)
         }
       }
+    }
+  }
+
+  /** 시작할 때 GET /healthz 결과를 남긴다 (Tailscale·개인 DNS·서버 꺼짐을 전송 전에 구분) */
+  private fun logHealth() {
+    try {
+      val conn = URL("$base/healthz").openConnection() as HttpURLConnection
+      try {
+        conn.connectTimeout = CONNECT_TIMEOUT_MS
+        conn.readTimeout = READ_TIMEOUT_MS
+        val code = conn.responseCode
+        val body = (if (code < 400) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }
+        Log.i(TAG, "health $base: HTTP $code ${body.orEmpty().take(200)}")
+      } finally {
+        conn.disconnect()
+      }
+    } catch (e: IOException) {
+      Log.w(TAG, "health $base failed: ${e.javaClass.simpleName}: ${e.message}")
     }
   }
 

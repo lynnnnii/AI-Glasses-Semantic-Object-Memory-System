@@ -73,8 +73,10 @@ import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -106,6 +108,10 @@ class CameraViewModel(
     /** 추적 좌표 기준 폭 (안경 MEDIUM 화질 504x896) */
     const val TRACK_REF_WIDTH = 504f
     private const val KEYFRAME_WAIT_STEP_MS = 25L
+    /** 서버로 보낼 고화질 사진의 긴 변 (서버 권장 2000px 안팎. 서버 검출은 960px로 줄여 보지만 외형 벡터는 원본에서 자름) */
+    private const val HIRES_MAX_SIDE = 2000
+    /** 키프레임을 고른 뒤 고화질 사진을 기다리는 최대 시간. 넘으면 스트림 키프레임을 대신 보낸다 */
+    private const val HIRES_WAIT_MS = 10_000L
     private const val KEYFRAME_WAIT_MAX_MS = 500L
     private const val SESSION_STOP_TIMEOUT_MS = 5_000L
   }
@@ -175,6 +181,9 @@ class CameraViewModel(
    */
   private val sessionId: String = java.util.UUID.randomUUID().toString()
 
+  /** 폰마다 고정된 ID (처음 실행 때 만들어 저장). 서버가 sessionId와 함께 기기를 구분한다 */
+  private val deviceId: String = EventMeta.deviceId(application)
+
   /** 이벤트 서버 전송. local.properties의 event_server_url이 비어 있으면 보내지 않고 파일만 저장한다 */
   private val uploader: EventUploader? =
       BuildConfig.EVENT_SERVER_URL.takeIf { it.isNotBlank() }?.let {
@@ -184,7 +193,7 @@ class CameraViewModel(
   /** 사진 없이 meta만 보내는 이벤트 (PICKED_UP, UNCERTAIN, REIDENTIFIED) */
   private fun sendWithoutPhoto(e: PlacementDetector.Event) {
     val up = uploader ?: return
-    val meta = EventMeta.base(e, sessionId, EventMeta.epochOffset())
+    val meta = EventMeta.base(e, sessionId, deviceId, EventMeta.epochOffset())
     viewModelScope.launch(Dispatchers.IO) {
       try {
         up.enqueue(meta)
@@ -194,12 +203,57 @@ class CameraViewModel(
     }
   }
 
+  /** 안경으로 찍은 고화질 원본을 긴 변 HIRES_MAX_SIDE로 줄인 JPEG (박스·글자 없음) */
+  private class HiresPhoto(val jpeg: ByteArray, val width: Int, val height: Int)
+
+  /** PLACED 확정 순간 찍기 시작한 고화질 사진 (eventId별). 키프레임을 고른 뒤 saveKeyframe이 꺼내 쓴다 */
+  private val hiresPhotos = java.util.concurrent.ConcurrentHashMap<String, Deferred<HiresPhoto?>>()
+
+  /**
+   * PLACED가 확정되면 바로 안경으로 고화질 사진을 찍는다 (물체가 놓여 있고 손이 떨어진 순간).
+   * 서버가 이 사진 전체에서 물건을 찾고 외형 벡터를 만든다. 실패하면 null → 스트림 키프레임을 대신 보낸다.
+   */
+  private fun captureHires(e: PlacementDetector.Event) {
+    val t0 = android.os.SystemClock.elapsedRealtime()
+    hiresPhotos[e.eventId] =
+        viewModelScope.async {
+          var photo: PhotoData? = null
+          stream
+              ?.capturePhoto()
+              ?.onSuccess { photo = it }
+              ?.onFailure { error, _ -> Log.w(PLACE_TAG, "hires capture failed key=${e.key}: ${error.description}") }
+          val p = photo ?: return@async null
+          withContext(Dispatchers.Default) {
+            val bmp = decodePhoto(p) ?: return@withContext null
+            val s = (HIRES_MAX_SIDE.toFloat() / maxOf(bmp.width, bmp.height)).coerceAtMost(1f)
+            val out =
+                if (s < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * s).toInt(), (bmp.height * s).toInt(), true)
+                else bmp
+            val jpeg =
+                java.io.ByteArrayOutputStream().use {
+                  out.compress(Bitmap.CompressFormat.JPEG, 90, it)
+                  it.toByteArray()
+                }
+            Log.i(
+                PLACE_TAG,
+                "hires key=${e.key} ${bmp.width}x${bmp.height} -> ${out.width}x${out.height} " +
+                    "${jpeg.size / 1024}KB in ${android.os.SystemClock.elapsedRealtime() - t0}ms",
+            )
+            HiresPhoto(jpeg, out.width, out.height).also {
+              if (out !== bmp) out.recycle()
+              bmp.recycle()
+            }
+          }
+        }
+  }
+
   private fun clock(): String =
       java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.KOREA).format(java.util.Date())
 
   /**
    * 고른 대표 프레임을 저장한다: 원본 JPEG + 정보 JSON (앱 외부 파일 폴더 keyframes/).
-   * 서버 주소가 설정되어 있으면 같은 JSON을 meta로, JPEG을 keyframe으로 서버에 보낸다 (PLACED).
+   * 서버 주소가 설정되어 있으면 같은 JSON을 meta로 서버에 보낸다 (PLACED). keyframe은 안경 고화질 원본이고
+   * box는 그 사진 좌표로 늘린 값이다. 고화질 사진이 없으면 지금까지처럼 스트림 프레임과 스트림 박스를 보낸다.
    * 화면에는 박스를 그린 작은 사진을 띄운다.
    */
   private fun saveKeyframe(sel: KeyframeSelector.Selection) {
@@ -225,7 +279,7 @@ class CameraViewModel(
           // confidence: 키프레임에서 이 물체 박스의 YOLO 원래 점수 (scores.confidence는 정규화된 품질 점수라 다름)
           val yoloScore = f.objects.getValue(e.key).second
           val json =
-              EventMeta.base(e, sessionId, offset, confidence = yoloScore)
+              EventMeta.base(e, sessionId, deviceId, offset, confidence = yoloScore)
                   .put("releaseEpochMs", e.releaseMs + offset)
                   .put("releaseToConfirmMs", e.confirmMs - e.releaseMs)
                   .put("frameAfterReleaseMs", f.timeMs - e.releaseMs)
@@ -243,9 +297,28 @@ class CameraViewModel(
                           .put("stability", s.stability.toDouble())
                           .put("context", s.context.toDouble()),
                   )
+          // 놓은 시각 (서버 새 형식의 필수 항목. 받은 시각이 아니라 놓은 시각)
+          json.put("timestampMs", e.releaseMs + offset)
+          val hires = hiresPhotos.remove(e.eventId)?.let { withTimeoutOrNull(HIRES_WAIT_MS) { it.await() } }
+          val hiresBox =
+              hires?.let {
+                EventMeta.scaleBox(
+                    floatArrayOf(real.left, real.top, real.right, real.bottom), f.width, f.height, it.width, it.height)
+              }
+          val sendJpg =
+              if (hires != null && hiresBox != null) {
+                // 스트림 값은 박스 변환 확인용으로 남긴다 (서버는 쓰지 않고 저장만 함)
+                json.put("streamBox", json.get("box")).put("streamImageSize", json.get("imageSize"))
+                json.put("box", org.json.JSONArray(hiresBox.map { it.toDouble() }))
+                json.put("imageSize", org.json.JSONArray(listOf(hires.width, hires.height)))
+                java.io.File(dir, "${name}_hires.jpg").apply { writeBytes(hires.jpeg) }
+              } else {
+                Log.w(PLACE_TAG, "no hires photo key=${e.key} (photo=${hires != null}), sending stream keyframe")
+                jpg
+              }
           java.io.File(dir, "$name.json").writeText(json.toString(2))
-          path = jpg.absolutePath
-          uploader?.enqueue(json, jpg)
+          path = sendJpg.absolutePath
+          uploader?.enqueue(json, sendJpg)
         }
         // 화면용: 박스를 그린 축소본
         val thumb = Bitmap.createScaledBitmap(bmp, bmp.width / 3, bmp.height / 3, true)
@@ -485,6 +558,7 @@ class CameraViewModel(
             PlacementDetector.EventType.PLACED -> {
               lastStates[e.key] = PlacementDetector.State.PLACED
               keyframes.onPlaced(e, now)
+              captureHires(e)
             }
             PlacementDetector.EventType.PICKED_UP -> {
               lastStates[e.key] = PlacementDetector.State.HELD
@@ -524,6 +598,7 @@ class CameraViewModel(
         for (sel in picks) saveKeyframe(sel)
         for (m in misses) {
           Log.i(PLACE_TAG, "keyframe miss key=${m.event.key} ${m.event.label}: ${m.reason}")
+          hiresPhotos.remove(m.event.eventId)?.cancel() // 키프레임 없는 PLACED는 보내지 않는다
           addLog(PlacementLog(clock(), m.event.key, m.event.label, m.event.type, m.reason, m.event.handSide, null, 0, null, null))
         }
 
