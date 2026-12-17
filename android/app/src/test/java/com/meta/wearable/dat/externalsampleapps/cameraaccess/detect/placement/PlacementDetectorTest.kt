@@ -379,7 +379,7 @@ class PlacementDetectorTest {
     // P3 채널 0만 (x, y) 칸 값 = x, 나머지 0
     val p3 = FloatArray(Appearance.P3_C * 80 * 80)
     for (y in 0 until 80) for (xx in 0 until 80) p3[y * 80 + xx] = xx.toFloat()
-    val v = Appearance.pool(p3, Appearance.P3_C, 80, 8f, 80f, 80f, 160f, 160f) // 칸 10~19
+    val v = Appearance.pool(p3, Appearance.P3_C, 80, 80, 8f, 80f, 80f, 160f, 160f) // 칸 10~19
     assertEquals(14.5f, v[0], 1e-4f)
     assertEquals(0f, v[1], 1e-6f)
   }

@@ -1,1 +1,5 @@
 /build
+
+# v2 detector models from tools/export_v2.py (team-internal weights, never commit)
+src/main/assets/best_rect.onnx
+src/main/assets/best_roi.onnx

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 알림 아이콘: 앱 아이콘 가운데(30..78, 그림은 37..71)만 잘라 상태 표시줄 크기에 맞춘다 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48"
+    android:tint="#FFFFFF">
+    <group
+        android:translateX="-30"
+        android:translateY="-30">
+        <path
+            android:pathData="M37,45V37H45M63,37H71V45M37,63V71H45M71,63V71H63"
+            android:strokeColor="#FFB619"
+            android:strokeLineCap="square"
+            android:strokeWidth="4" />
+        <group
+            android:pivotX="54"
+            android:pivotY="60.5"
+            android:rotation="-12">
+            <path
+                android:fillColor="#E9EDF1"
+                android:pathData="M48,50h12a2.5,2.5 0,0 1,2.5 2.5v5.5a2.5,2.5 0,0 1,-2.5 2.5h-12a2.5,2.5 0,0 1,-2.5 -2.5v-5.5a2.5,2.5 0,0 1,2.5 -2.5z" />
+        </group>
+        <path
+            android:fillColor="#8A93A6"
+            android:pathData="M42,62.5h24a1,1 0,0 1,0 2h-24a1,1 0,0 1,0 -2z" />
+    </group>
+</vector>

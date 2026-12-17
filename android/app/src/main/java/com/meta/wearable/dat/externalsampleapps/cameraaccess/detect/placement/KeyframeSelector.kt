@@ -76,6 +76,10 @@ class KeyframeSelector(
   private val buffer = ArrayDeque<FrameRec>()
   private val pending = ArrayList<Pending>()
 
+  /** 대표 프레임을 고르는 중인 이벤트가 있는지 (있으면 절전하지 않는다) */
+  val busy: Boolean
+    get() = pending.isNotEmpty()
+
   /** 지금 버퍼에 든 프레임 수 (화면 표시용) */
   val bufferSize: Int
     get() = buffer.size

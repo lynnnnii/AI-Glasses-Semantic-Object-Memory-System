@@ -60,6 +60,8 @@ import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.placement.Pt
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.HandTracker
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.I420ToBitmap
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.YoloDetector
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.v2.PatchTracker
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.detect.v2.PossessionFilter
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.AudioInputHandler
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.HevcDecoder
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.HevcParameterSetCollector
@@ -73,9 +75,12 @@ import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -105,7 +110,17 @@ class CameraViewModel(
     const val TRACK_LOW_THRESH = 0.1f
     /** 추적 좌표 기준 폭 (안경 MEDIUM 화질 504x896) */
     const val TRACK_REF_WIDTH = 504f
+    /** 절전: 손이 이만큼 안 보이면 */
+    private const val IDLE_AFTER_MS = 1000L
+    /** 절전: YOLO를 이 프레임마다 1번 */
+    private const val IDLE_YOLO_EVERY = 3L
+    /** 놓기 후보 때 미리 찍은 사진을 PLACED 확정까지 기다리는 시간 */
+    private const val PRECAPTURE_KEEP_MS = 3000L
     private const val KEYFRAME_WAIT_STEP_MS = 25L
+    /** 서버로 보낼 고화질 사진의 긴 변 (서버 권장 2000px 안팎. 서버 검출은 960px로 줄여 보지만 외형 벡터는 원본에서 자름) */
+    private const val HIRES_MAX_SIDE = 2000
+    /** 키프레임을 고른 뒤 고화질 사진을 기다리는 최대 시간. 넘으면 스트림 키프레임을 대신 보낸다 */
+    private const val HIRES_WAIT_MS = 10_000L
     private const val KEYFRAME_WAIT_MAX_MS = 500L
     private const val SESSION_STOP_TIMEOUT_MS = 5_000L
   }
@@ -144,6 +159,12 @@ class CameraViewModel(
       val totalMs: Float,
       val detectFps: Float,
       val streamFps: Float,
+      /** 손 주변 확대 탐지 시간 (손이 없으면 0) */
+      val roiMs: Float = 0f,
+      /** v2: 추적 ID → (손에 있음, 놓여 있음, 사라짐) 확률 */
+      val probs: Map<Int, FloatArray> = emptyMap(),
+      /** 절전으로 이번 프레임은 YOLO를 건너뜀 (물체 박스는 이전 프레임 것) */
+      val yoloSkipped: Boolean = false,
   )
 
   private class RawFrame(val data: ByteArray, val width: Int, val height: Int)
@@ -175,23 +196,59 @@ class CameraViewModel(
    */
   private val sessionId: String = java.util.UUID.randomUUID().toString()
 
+  /** 폰마다 고정된 ID (처음 실행 때 만들어 저장). 서버가 sessionId와 함께 기기를 구분한다 */
+  private val deviceId: String = EventMeta.deviceId(application)
+
   /** 이벤트 서버 전송. local.properties의 event_server_url이 비어 있으면 보내지 않고 파일만 저장한다 */
   private val uploader: EventUploader? =
       BuildConfig.EVENT_SERVER_URL.takeIf { it.isNotBlank() }?.let {
         EventUploader(application, it, BuildConfig.EVENT_SERVER_TOKEN, viewModelScope)
       }
 
-  /** 사진 없이 meta만 보내는 이벤트 (PICKED_UP, UNCERTAIN, REIDENTIFIED) */
-  private fun sendWithoutPhoto(e: PlacementDetector.Event) {
-    val up = uploader ?: return
-    val meta = EventMeta.base(e, sessionId, EventMeta.epochOffset())
-    viewModelScope.launch(Dispatchers.IO) {
-      try {
-        up.enqueue(meta)
-      } catch (t: Throwable) {
-        Log.e(PLACE_TAG, "event enqueue failed ${e.type} key=${e.key}", t)
-      }
-    }
+  /** 안경으로 찍은 고화질 원본을 긴 변 HIRES_MAX_SIDE로 줄인 JPEG (박스·글자 없음) */
+  private class HiresPhoto(val jpeg: ByteArray, val width: Int, val height: Int)
+
+  /** PLACED 확정 순간 찍기 시작한 고화질 사진 (eventId별). 키프레임을 고른 뒤 saveKeyframe이 꺼내 쓴다 */
+  private val hiresPhotos = java.util.concurrent.ConcurrentHashMap<String, Deferred<HiresPhoto?>>()
+
+  /**
+   * 안경으로 고화질 사진을 찍기 시작한다. v1은 PLACED 확정 때, v2는 놓기 후보(손을 떼기 시작한 순간)에 바로 찍는다.
+   * 서버가 이 사진 전체에서 물건을 찾고 외형 벡터를 만든다. 실패하면 null → 스트림 키프레임을 대신 보낸다.
+   */
+  private fun captureHires(eventId: String, key: Int) {
+    val t0 = android.os.SystemClock.elapsedRealtime()
+    hiresPhotos[eventId] =
+        viewModelScope.async {
+          var photo: PhotoData? = null
+          stream
+              ?.capturePhoto()
+              ?.onSuccess { photo = it }
+              ?.onFailure { error, _ -> Log.w(PLACE_TAG, "hires capture failed key=$key: ${error.description}") }
+          val p = photo
+          logEvent("-", if (p == null) "HIRES_FAIL" else "HIRES_OK", key, "", t0 + EventMeta.epochOffset(), eventId, "")
+          if (p == null) return@async null
+          withContext(Dispatchers.Default) {
+            val bmp = decodePhoto(p) ?: return@withContext null
+            val s = (HIRES_MAX_SIDE.toFloat() / maxOf(bmp.width, bmp.height)).coerceAtMost(1f)
+            val out =
+                if (s < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * s).toInt(), (bmp.height * s).toInt(), true)
+                else bmp
+            val jpeg =
+                java.io.ByteArrayOutputStream().use {
+                  out.compress(Bitmap.CompressFormat.JPEG, 90, it)
+                  it.toByteArray()
+                }
+            Log.i(
+                PLACE_TAG,
+                "hires key=$key ${bmp.width}x${bmp.height} -> ${out.width}x${out.height} " +
+                    "${jpeg.size / 1024}KB in ${android.os.SystemClock.elapsedRealtime() - t0}ms",
+            )
+            HiresPhoto(jpeg, out.width, out.height).also {
+              if (out !== bmp) out.recycle()
+              bmp.recycle()
+            }
+          }
+        }
   }
 
   private fun clock(): String =
@@ -199,7 +256,8 @@ class CameraViewModel(
 
   /**
    * 고른 대표 프레임을 저장한다: 원본 JPEG + 정보 JSON (앱 외부 파일 폴더 keyframes/).
-   * 서버 주소가 설정되어 있으면 같은 JSON을 meta로, JPEG을 keyframe으로 서버에 보낸다 (PLACED).
+   * 서버 주소가 설정되어 있으면 같은 JSON을 meta로 서버에 보낸다 (PLACED). keyframe은 안경 고화질 원본이고
+   * box는 그 사진 좌표로 늘린 값이다. 고화질 사진이 없으면 지금까지처럼 스트림 프레임과 스트림 박스를 보낸다.
    * 화면에는 박스를 그린 작은 사진을 띄운다.
    */
   private fun saveKeyframe(sel: KeyframeSelector.Selection) {
@@ -225,7 +283,7 @@ class CameraViewModel(
           // confidence: 키프레임에서 이 물체 박스의 YOLO 원래 점수 (scores.confidence는 정규화된 품질 점수라 다름)
           val yoloScore = f.objects.getValue(e.key).second
           val json =
-              EventMeta.base(e, sessionId, offset, confidence = yoloScore)
+              EventMeta.base(e, sessionId, deviceId, offset, confidence = yoloScore)
                   .put("releaseEpochMs", e.releaseMs + offset)
                   .put("releaseToConfirmMs", e.confirmMs - e.releaseMs)
                   .put("frameAfterReleaseMs", f.timeMs - e.releaseMs)
@@ -243,9 +301,33 @@ class CameraViewModel(
                           .put("stability", s.stability.toDouble())
                           .put("context", s.context.toDouble()),
                   )
+          // 놓은 시각 (서버 새 형식의 필수 항목. 받은 시각이 아니라 놓은 시각)
+          json.put("timestampMs", e.releaseMs + offset)
+          val hires = hiresPhotos.remove(e.eventId)?.let { withTimeoutOrNull(HIRES_WAIT_MS) { it.await() } }
+          val hiresBox =
+              hires?.let {
+                EventMeta.scaleBox(
+                    floatArrayOf(real.left, real.top, real.right, real.bottom), f.width, f.height, it.width, it.height)
+              }
+          val sendJpg =
+              if (hires != null && hiresBox != null) {
+                // 스트림 값은 박스 변환 확인용으로 남긴다 (서버는 쓰지 않고 저장만 함)
+                json.put("streamBox", json.get("box")).put("streamImageSize", json.get("imageSize"))
+                json.put("box", org.json.JSONArray(hiresBox.map { it.toDouble() }))
+                json.put("imageSize", org.json.JSONArray(listOf(hires.width, hires.height)))
+                java.io.File(dir, "${name}_hires.jpg").apply { writeBytes(hires.jpeg) }
+              } else {
+                Log.w(PLACE_TAG, "no hires photo key=${e.key} (photo=${hires != null}), sending stream keyframe")
+                jpg
+              }
           java.io.File(dir, "$name.json").writeText(json.toString(2))
-          path = jpg.absolutePath
-          uploader?.enqueue(json, jpg)
+          path = sendJpg.absolutePath
+          // 서버에는 사진과 놓은 시각만 보낸다 (eventId는 다시 보낼 때 서버가 같은 이벤트를 두 번 저장하지 않게 하는 용도).
+          // 박스·점수 등 나머지는 폰의 json 파일에만 남긴다. 다시 집음·사라짐·다시 찾음은 보내지 않는다
+          uploader?.enqueue(
+              org.json.JSONObject().put("eventId", e.eventId).put("timestampMs", e.releaseMs + offset),
+              sendJpg,
+          )
         }
         // 화면용: 박스를 그린 축소본
         val thumb = Bitmap.createScaledBitmap(bmp, bmp.width / 3, bmp.height / 3, true)
@@ -284,8 +366,71 @@ class CameraViewModel(
   /** 손 추적(MediaPipe) 사용 여부. 끄면 YOLO만 돌아서 속도를 비교해 볼 수 있다. */
   @Volatile var handsEnabled: Boolean = true
 
+  /** 판단 엔진: true면 v2(PossessionFilter), false면 v1(PlacementDetector). 둘 다 돌려 CSV에 남기고 고른 쪽만 사진·서버에 쓴다 */
+  @Volatile var useV2: Boolean = true
+
+  /**
+   * 손 주변 확대 탐지. 손에 쥔 작은 물건을 더 잘 찾지만, 폰 CPU에서 손이 보이는 프레임마다 60~70ms가 더 들어
+   * 처리 속도가 초당 약 8장에서 5장으로 떨어진다 (2026-12 갤럭시 S22 Ultra 측정). 그래서 기본은 끔
+   */
+  @Volatile var handZoom: Boolean = false
+
+  /** 손도 들고 있는 물건도 없을 때 YOLO를 3프레임에 1번만 돌린다 */
+  @Volatile var powerSave: Boolean = true
+
+  // MARK: - 평가 로그 (CSV)
+  // 앱 외부 파일 폴더 logs/에 앱을 켤 때마다 두 파일을 만든다. tools/eval.py가 tools/label.html의 라벨과 맞춰 채점한다.
+  //   *_frames.csv: 처리한 프레임마다 한 줄 (시각, 단계별 ms, 탐지·손 수, 절전 여부)
+  //   *_events.csv: v1·v2 이벤트 모두, v2 놓기 후보, 고화질 촬영 결과, 스트림 시작
+  private val logStamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+  private val frameCsv by lazy {
+    csv("frames", "epochMs,convertMs,yoloMs,handMs,roiMs,totalMs,yoloSkipped,detections,roiDetections,hands,maxHeld")
+  }
+  private val eventCsv by lazy { csv("events", "epochMs,engine,type,key,label,refEpochMs,eventId,reason") }
+  private var frameRows = 0
+
+  private fun csv(kind: String, header: String): java.io.PrintWriter? =
+      getApplication<Application>().getExternalFilesDir("logs")?.let { dir ->
+        java.io.PrintWriter(java.io.File(dir, "${logStamp}_$kind.csv").bufferedWriter()).apply {
+          println(header)
+          flush()
+        }
+      }
+
+  /** refEpochMs: 이벤트는 놓은 시각, 후보는 후보 시각, 고화질은 촬영 시작 시각 */
+  private fun logEvent(engine: String, type: String, key: Int, label: String, refEpochMs: Long?, eventId: String, reason: String) {
+    val pw = eventCsv ?: return
+    synchronized(pw) {
+      pw.println(
+          listOf(System.currentTimeMillis(), engine, type, key, label, refEpochMs ?: "", eventId, "\"${reason.replace("\"", "'")}\"")
+              .joinToString(","))
+      pw.flush()
+    }
+  }
+
+  private fun logFrame(
+      epochMs: Long,
+      convertMs: Float,
+      yoloMs: Float,
+      handMs: Float,
+      roiMs: Float,
+      totalMs: Float,
+      skipped: Boolean,
+      detections: Int,
+      roiDetections: Int,
+      hands: Int,
+      maxHeld: Float,
+  ) {
+    val pw = frameCsv ?: return
+    pw.println(
+        "$epochMs,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d,%.3f"
+            .format(java.util.Locale.US, convertMs, yoloMs, handMs, roiMs, totalMs, if (skipped) 1 else 0, detections, roiDetections, hands, maxHeld))
+    if (++frameRows % 30 == 0) pw.flush()
+  }
+
   private val rawFrames = Channel<RawFrame>(Channel.CONFLATED)
   private var detector: YoloDetector? = null
+  private var roiDetector: YoloDetector? = null
   private var handTracker: HandTracker? = null
   // decoderLock으로 보호 (샘플의 미리보기 디코더와 같은 방식)
   private var yoloDecoder: HevcToI420? = null
@@ -333,24 +478,44 @@ class CameraViewModel(
   private var streamErrorJob: Job? = null
 
   init {
-    // YOLO 처리 루프: 모델을 한 번 올리고, 들어오는 최신 프레임마다 변환 → 탐지 → 화면 갱신.
+    // 인식 처리 루프 (CV v2). 프레임마다:
+    //   변환 → [YOLO 전체 화면 ∥ 손 ∥ 손 주변 확대 YOLO (이전 프레임 손 위치)] 동시 실행 → 합치기 → 추적
+    //   → 판단 (v1·v2 둘 다 돌려 CSV에 남기고, 화면·사진·서버에는 useV2로 고른 쪽만 쓴다) → 대표 프레임·고화질 사진
+    // 절전: 손이 IDLE_AFTER_MS 넘게 안 보이고 들고 있거나 놓는 중인 물건도 없으면 YOLO를 IDLE_YOLO_EVERY 프레임에 1번만 돌린다.
+    // 손 없이는 물건을 놓을 수 없으므로 손이 다시 보이면 바로 매 프레임으로 돌아온다.
     viewModelScope.launch(Dispatchers.Default) {
+      val app = getApplication<Application>()
       val det =
           try {
-            YoloDetector(getApplication()).also { detector = it }
+            // best_rect.onnx는 팀 내부 가중치라 커밋하지 않는다 (tools/export_v2.py로 생성). 없으면 레포의 best.onnx(640x640)로 돈다
+            runCatching { YoloDetector(app, "best_rect.onnx") }
+                .getOrElse {
+                  Log.w(TAG, "best_rect.onnx 없음, best.onnx로 대신 탐지: ${it.message}")
+                  YoloDetector(app, "best.onnx")
+                }
+                .also { detector = it }
           } catch (e: Exception) {
             Log.e(TAG, "YOLO model load failed", e)
             _detectorError.value = "모델 로드 실패: ${e.message}"
             return@launch
           }
-      Log.i(TAG, "YOLO model loaded, labels=${det.labels}")
-      // 첫 추론은 느리므로 빈 프레임으로 미리 한 번 돌려 둔다 (워밍업).
+      Log.i(TAG, "YOLO model loaded ${det.inputW}x${det.inputH}, labels=${det.labels}")
+      // 손 주변 확대 탐지 (없어도 나머지는 돈다)
+      val roiDet =
+          try {
+            YoloDetector(app, "best_roi.onnx", threads = 2).also { roiDetector = it }
+          } catch (e: Exception) {
+            Log.e(TAG, "ROI model load failed", e)
+            null
+          }
+      // 첫 추론은 느리므로 빈 프레임으로 미리 돌려 둔다 (워밍업).
       try {
         val warm = Bitmap.createBitmap(504, 896, Bitmap.Config.ARGB_8888)
         repeat(8) {
           val r = det.detect(warm, confidenceThreshold)
           Log.i(TAG, "YOLO warmup ${it + 1}: inference ${"%.0f".format(r.inferenceMs)} ms, pre ${"%.0f".format(r.preMs)} ms")
         }
+        roiDet?.let { d -> repeat(4) { d.detectRegions(warm, listOf(RectF(100f, 300f, 388f, 588f)), confidenceThreshold) } }
         warm.recycle()
       } catch (e: Exception) {
         Log.e(TAG, "YOLO warmup failed", e)
@@ -359,13 +524,18 @@ class CameraViewModel(
       // 손 추적 모델 (실패해도 YOLO는 계속 돌린다)
       val hands =
           try {
-            HandTracker(getApplication()).also { handTracker = it }
+            HandTracker(app).also { handTracker = it }
           } catch (e: Throwable) {
             Log.e(TAG, "Hand model load failed", e)
             _detectorError.value = "손 모델 로드 실패: ${e.message}"
             null
           }
       if (hands != null) Log.i(TAG, "Hand landmarker loaded")
+      // 세 모델을 각자 한 줄(스레드)에서 동시에 돌린다. 폰 CPU가 이미 꽉 차 있어 차례로 돌릴 때와 속도는 비슷하다
+      // (프레임당 약 125ms, 2026-12 측정). GPU로 옮기면 이득이 생긴다
+      val yoloLane = Dispatchers.Default.limitedParallelism(1)
+      val handLane = Dispatchers.Default.limitedParallelism(1)
+      val roiLane = Dispatchers.Default.limitedParallelism(1)
       var lastDone = 0L
       var fps = 0f
       // 물체 추적: BoT-SORT (+ 카메라 움직임 보정)
@@ -376,42 +546,91 @@ class CameraViewModel(
       val trails = HashMap<Int, ArrayDeque<PointF>>()
       // 내려놓음 판단 + 대표 프레임 선택 (모두 기준 좌표에서)
       val placement = PlacementDetector()
+      val possession = PossessionFilter()
+      val patches = PatchTracker()
       val keyframes = KeyframeSelector()
       val lastStates = HashMap<Int, PlacementDetector.State>()
+      // 놓기 후보 때 미리 시작한 고화질 촬영 (eventId → 시작 시각). PRECAPTURE_KEEP_MS 안에 PLACED가 안 되면 버린다
+      val precaptures = HashMap<String, Long>()
+      var prevHandBoxes = emptyList<RectF>()
+      var lastHandMs = 0L
+      var lastFrameMs = 0L
+      var frameNo = 0L
+      var shiftX = 0f // YOLO를 건너뛴 프레임의 머리 움직임을 모아 둔다
+      var shiftY = 0f
+      var last: DetectionFrame? = null
       for (frame in rawFrames) {
         val tStart = android.os.SystemClock.elapsedRealtimeNanos()
+        val now = android.os.SystemClock.elapsedRealtime()
+        val off = EventMeta.epochOffset()
+        if (now - lastFrameMs > 2000) logEvent("-", "STREAM_START", 0, "", null, "", "${frame.width}x${frame.height}")
+        lastFrameMs = now
         val bitmap = I420ToBitmap.convert(frame.data, frame.width, frame.height, swapUV) ?: continue
         val convertMs = (android.os.SystemClock.elapsedRealtimeNanos() - tStart) / 1e6f
-        val result =
+        val k = TRACK_REF_WIDTH / bitmap.width // 실제 → 기준 좌표
+        val shift = gmc.estimate(frame.data, frame.width, frame.height)
+        shiftX += shift[0] * k
+        shiftY += shift[1] * k
+        frameNo++
+        val skip =
+            powerSave &&
+                !possession.busy &&
+                !keyframes.busy &&
+                precaptures.isEmpty() &&
+                now - lastHandMs > IDLE_AFTER_MS &&
+                frameNo % IDLE_YOLO_EVERY != 0L
+        val regions =
+            if (roiDet == null || skip || !handZoom) emptyList()
+            else prevHandBoxes.map { YoloDetector.handRegion(it) }.let {
+              // 두 손이 겹치면 한 번에 (두 손으로 쥔 물건)
+              if (it.size == 2 && RectF.intersects(it[0], it[1])) listOf(RectF(it[0]).apply { union(it[1]) }) else it
+            }
+        var roiMs = 0f
+        val perceived =
             try {
-              // BoT-SORT는 점수 낮은 탐지(0.1~기준)도 2차 짝짓기에 쓰므로 낮게 받아 둔다 (ultralytics track과 같음)
-              det.detect(bitmap, TRACK_LOW_THRESH)
+              coroutineScope {
+                val y = if (skip) null else async(yoloLane) { det.detect(bitmap, TRACK_LOW_THRESH) }
+                val h = if (hands != null && handsEnabled) async(handLane) { hands.detect(bitmap) } else null
+                val r =
+                    if (regions.isEmpty()) null
+                    else
+                        async(roiLane) {
+                          val t0 = android.os.SystemClock.elapsedRealtimeNanos()
+                          // BoT-SORT는 점수 낮은 탐지(0.1~기준)도 2차 짝짓기에 쓰므로 낮게 받아 둔다 (ultralytics track과 같음)
+                          roiDet!!.detectRegions(bitmap, regions, TRACK_LOW_THRESH).also {
+                            roiMs = (android.os.SystemClock.elapsedRealtimeNanos() - t0) / 1e6f
+                          }
+                        }
+                Triple(y?.await(), h?.await(), r?.await().orEmpty())
+              }
             } catch (e: Exception) {
-              Log.e(TAG, "YOLO inference failed", e)
+              Log.e(TAG, "inference failed", e)
               _detectorError.value = "추론 실패: ${e.message}"
               continue
             }
-        val handResult =
-            if (hands != null && handsEnabled) {
-              try {
-                hands.detect(bitmap)
-              } catch (e: Exception) {
-                Log.e(TAG, "Hand inference failed", e)
-                _detectorError.value = "손 추적 실패: ${e.message}"
-                null
-              }
-            } else {
-              null
-            }
-        val now = android.os.SystemClock.elapsedRealtime()
+        val (full, handResult, roiDets) = perceived
+        prevHandBoxes = handResult?.hands.orEmpty().map { it.box }
+        if (prevHandBoxes.isNotEmpty()) lastHandMs = now
+
+        if (full == null) {
+          // 절전 프레임: 손만 새로 그린다
+          val totalMs = (android.os.SystemClock.elapsedRealtimeNanos() - tStart) / 1e6f
+          last?.let { _detectionFrame.value = it.copy(bitmap = bitmap, hands = handResult, totalMs = totalMs, yoloSkipped = true) }
+          logFrame(now + off, convertMs, 0f, handResult?.inferenceMs ?: 0f, 0f, totalMs, true, 0, 0, prevHandBoxes.size, 0f)
+          continue
+        }
+        val dets = YoloDetector.merge(full.detections, roiDets)
+        val result = full.copy(detections = dets)
         val tTrack = android.os.SystemClock.elapsedRealtimeNanos()
-        val k = TRACK_REF_WIDTH / bitmap.width // 실제 → 기준 좌표
-        val shift = gmc.estimate(frame.data, frame.width, frame.height)
+        val sx = shiftX
+        val sy = shiftY
+        shiftX = 0f
+        shiftY = 0f
         botSort.trackHighThresh = confidenceThreshold
         botSort.newTrackThresh = confidenceThreshold
         val tracks =
             botSort.update(
-                result.detections.map { d ->
+                dets.map { d ->
                   BotSort.Input(
                       Bbox(d.box.left * k, d.box.top * k, d.box.right * k, d.box.bottom * k),
                       d.score,
@@ -419,13 +638,13 @@ class CameraViewModel(
                   )
                 },
                 now,
-                shift[0] * k,
-                shift[1] * k,
+                sx,
+                sy,
             )
         trails.keys.retainAll(tracks.mapTo(HashSet()) { it.id })
         // 이동 경로도 카메라 움직임만큼 옮겨서, 화면에는 "물체 자체의 움직임"만 남게 한다
-        if (shift[0] != 0f || shift[1] != 0f) {
-          for (trail in trails.values) for (p in trail) p.offset(shift[0] * k, shift[1] * k)
+        if (sx != 0f || sy != 0f) {
+          for (trail in trails.values) for (p in trail) p.offset(sx, sy)
         }
         val objects =
             tracks.map { t ->
@@ -443,32 +662,58 @@ class CameraViewModel(
             }
         val trackMs = (android.os.SystemClock.elapsedRealtimeNanos() - tTrack) / 1e6f
 
-        // 내려놓음 판단
+        // 내려놓음 판단 (v1·v2 같은 입력)
         val handObs =
             handResult?.hands.orEmpty().map { h ->
               PlacementDetector.HandObs(h.id, h.side, h.landmarks.map { Pt(it.x * k, it.y * k) })
             }
-        val pr =
-            placement.update(
-                now,
-                tracks.map { t ->
-                  val b = t.box
-                  PlacementDetector.ObjectObs(
-                      t.id,
-                      t.classId,
-                      det.labels.getOrElse(t.classId) { "class${t.classId}" },
-                      t.score,
-                      b,
-                      // YOLO 넥 특징으로 만든 외형 벡터 (실제 프레임 좌표로 되돌려 요청)
-                      det.embed(RectF(b.left / k, b.top / k, b.right / k, b.bottom / k)),
-                  )
-                },
-                handObs,
-                shift[0] * k,
-                shift[1] * k,
-            )
+        val handBoxes =
+            handObs.map { h ->
+              Bbox(h.landmarks.minOf { it.x }, h.landmarks.minOf { it.y }, h.landmarks.maxOf { it.x }, h.landmarks.maxOf { it.y })
+            }
+        val objs =
+            tracks.map { t ->
+              val b = t.box
+              PlacementDetector.ObjectObs(
+                  t.id,
+                  t.classId,
+                  det.labels.getOrElse(t.classId) { "class${t.classId}" },
+                  t.score,
+                  b,
+                  // YOLO 넥 특징으로 만든 외형 벡터 (실제 프레임 좌표로 되돌려 요청)
+                  det.embed(RectF(b.left / k, b.top / k, b.right / k, b.bottom / k)),
+              )
+            }
+        val pr1 = placement.update(now, objs, handObs, sx, sy)
+        val pr2 =
+            possession.update(now, objs, handObs, sx, sy, frame.width * k, frame.height * k) { key, b ->
+              patches.find(key, frame.data, frame.width, frame.height, Bbox(b.left / k, b.top / k, b.right / k, b.bottom / k))
+                  ?.let { Bbox(it.left * k, it.top * k, it.right * k, it.bottom * k) }
+            }
+        // 손이 닿지 않은 채 보이는 물건의 모습을 패치로 기억해 둔다 (탐지가 끊기면 PatchTracker로 찾는다)
+        for (s in pr2.statuses) {
+          if (s.state == PlacementDetector.State.HELD || s.state == PlacementDetector.State.CONTACT) continue
+          val b = tracks.firstOrNull { it.id == s.trackId }?.box ?: continue
+          if (handBoxes.any { it.left < b.right && b.left < it.right && it.top < b.bottom && b.top < it.bottom }) continue
+          patches.remember(s.key, frame.data, frame.width, frame.height, Bbox(b.left / k, b.top / k, b.right / k, b.bottom / k))
+        }
+        for (e in pr1.events) logEvent("v1", e.type.name, e.key, e.label, e.releaseMs + off, e.eventId, e.reason)
+        for (e in pr2.events) logEvent("v2", e.type.name, e.key, e.label, e.releaseMs + off, e.eventId, e.reason)
+        for (c in possession.candidates) logEvent("v2", "CANDIDATE", c.key, c.label, c.atMs + off, c.eventId, "")
+        val useV2 = this@CameraViewModel.useV2
+        if (useV2) {
+          for (c in possession.candidates) {
+            precaptures[c.eventId] = now
+            captureHires(c.eventId, c.key)
+          }
+        }
+        precaptures.entries.removeAll { (id, t) ->
+          (now - t > PRECAPTURE_KEEP_MS).also { if (it) hiresPhotos.remove(id)?.cancel() }
+        }
+        val pr = if (useV2) pr2 else pr1
         val stateByTrack = pr.statuses.associateBy { it.trackId }
-        if (placement.reidLog.isNotEmpty()) Log.i(PLACE_TAG, "reid candidates: ${placement.reidLog.joinToString()}")
+        val reidLog = if (useV2) possession.reidLog else placement.reidLog
+        if (reidLog.isNotEmpty()) Log.i(PLACE_TAG, "reid candidates: ${reidLog.joinToString()}")
         for (s in pr.statuses) {
           if (lastStates[s.key] != s.state) {
             Log.i(PLACE_TAG, "obj key=${s.key} #${s.trackId} ${s.label}: ${lastStates[s.key]} -> ${s.state}")
@@ -478,32 +723,33 @@ class CameraViewModel(
         for (e in pr.events) {
           Log.i(
               PLACE_TAG,
-              "EVENT ${e.type} key=${e.key} #${e.trackId} ${e.label} hand=${e.handSide} " +
+              "EVENT ${if (useV2) "v2" else "v1"} ${e.type} key=${e.key} #${e.trackId} ${e.label} hand=${e.handSide} " +
                   "release→confirm ${e.confirmMs - e.releaseMs}ms visible=${e.visibleAtConfirm} (${e.reason})",
           )
           when (e.type) {
             PlacementDetector.EventType.PLACED -> {
               lastStates[e.key] = PlacementDetector.State.PLACED
               keyframes.onPlaced(e, now)
+              // v2는 놓기 후보 때 이미 찍기 시작했다 (같은 eventId)
+              if (precaptures.remove(e.eventId) == null || !hiresPhotos.containsKey(e.eventId)) captureHires(e.eventId, e.key)
             }
             PlacementDetector.EventType.PICKED_UP -> {
               lastStates[e.key] = PlacementDetector.State.HELD
               addLog(PlacementLog(clock(), e.key, e.label, e.type, e.reason, e.handSide, null, 0, null, null))
-              sendWithoutPhoto(e)
             }
             PlacementDetector.EventType.UNCERTAIN -> {
               lastStates[e.key] = PlacementDetector.State.UNCERTAIN
               addLog(PlacementLog(clock(), e.key, e.label, e.type, e.reason, e.handSide, null, 0, null, null))
-              sendWithoutPhoto(e)
             }
             PlacementDetector.EventType.REIDENTIFIED -> {
               addLog(PlacementLog(clock(), e.key, e.label, e.type, e.reason, null, null, 0, null, null))
-              sendWithoutPhoto(e)
             }
           }
         }
-        // 대표 프레임 후보 기록 (원본 I420 배열을 그대로 참조)
+        // 대표 프레임 후보 기록 (원본 I420 배열을 그대로 참조). v2는 패치로만 찾은 물건도 후보에 넣는다
         val keyByTrack = pr.statuses.associate { it.trackId to it.key }
+        val seen = tracks.mapNotNull { t -> keyByTrack[t.id]?.let { it to (t.box to t.score) } }.toMap().toMutableMap()
+        if (useV2) for ((key, b) in possession.patchSeen) seen.putIfAbsent(key, b to 0.5f)
         val rec =
             KeyframeSelector.FrameRec(
                 timeMs = now,
@@ -512,18 +758,16 @@ class CameraViewModel(
                 height = frame.height,
                 frameW = frame.width * k,
                 frameH = frame.height * k,
-                objects = tracks.mapNotNull { t -> keyByTrack[t.id]?.let { it to (t.box to t.score) } }.toMap(),
-                handBoxes =
-                    handObs.map { h ->
-                      Bbox(h.landmarks.minOf { it.x }, h.landmarks.minOf { it.y }, h.landmarks.maxOf { it.x }, h.landmarks.maxOf { it.y })
-                    },
-                headShift = KeyframeSelector.shiftMagnitude(shift[0] * k, shift[1] * k),
+                objects = seen,
+                handBoxes = handBoxes,
+                headShift = KeyframeSelector.shiftMagnitude(sx, sy),
                 sharpness = KeyframeSelector.sharpness(frame.data, frame.width, frame.height),
             )
         val (picks, misses) = keyframes.addFrame(rec)
         for (sel in picks) saveKeyframe(sel)
         for (m in misses) {
           Log.i(PLACE_TAG, "keyframe miss key=${m.event.key} ${m.event.label}: ${m.reason}")
+          hiresPhotos.remove(m.event.eventId)?.cancel() // 키프레임 없는 PLACED는 보내지 않는다
           addLog(PlacementLog(clock(), m.event.key, m.event.label, m.event.type, m.reason, m.event.handSide, null, 0, null, null))
         }
 
@@ -533,15 +777,30 @@ class CameraViewModel(
           fps = if (fps == 0f) inst else fps * 0.8f + inst * 0.2f
         }
         lastDone = now
-        _detectionFrame.value =
-            DetectionFrame(bitmap, result, objects, handResult, stateByTrack, convertMs, totalMs, fps, streamFps)
+        val probs = if (useV2) pr2.statuses.mapNotNull { s -> possession.probabilities(s.key)?.let { s.trackId to it } }.toMap() else emptyMap()
+        val f = DetectionFrame(bitmap, result, objects, handResult, stateByTrack, convertMs, totalMs, fps, streamFps, roiMs, probs, false)
+        last = f
+        _detectionFrame.value = f
+        logFrame(
+            now + off,
+            convertMs,
+            full.preMs + full.inferenceMs,
+            handResult?.inferenceMs ?: 0f,
+            roiMs,
+            totalMs,
+            false,
+            full.detections.size,
+            roiDets.size,
+            prevHandBoxes.size,
+            probs.values.maxOfOrNull { it[0] } ?: 0f,
+        )
         if (objects.isNotEmpty() || !handResult?.hands.isNullOrEmpty()) {
           Log.d(
               TAG,
-              "detect ${"%.0f".format(result.inferenceMs)}ms pre ${"%.0f".format(result.preMs)}ms " +
+              "detect ${"%.0f".format(full.inferenceMs)}ms pre ${"%.0f".format(full.preMs)}ms roi ${"%.0f".format(roiMs)}ms/${regions.size} " +
                   "conv ${"%.0f".format(convertMs)}ms track ${"%.1f".format(trackMs)}ms " +
-                  "total ${"%.0f".format(totalMs)}ms raw ${result.detections.size} " +
-                  "gmc ${"%.0f".format(shift[0])},${"%.0f".format(shift[1])} " +
+                  "total ${"%.0f".format(totalMs)}ms raw ${full.detections.size}+${roiDets.size} " +
+                  "gmc ${"%.0f".format(sx)},${"%.0f".format(sy)} " +
                   objects.joinToString { "#${it.id} ${it.detection.label} ${"%.2f".format(it.detection.score)}" } +
                   (handResult?.let { hr ->
                     " | hands ${"%.0f".format(hr.inferenceMs)}ms " +
@@ -568,6 +827,11 @@ class CameraViewModel(
             frame.isCodecConfig,
         )
       }
+    }
+
+    // 녹화 파일의 첫 프레임 시각 (eval.py가 라벨 시각을 이벤트 시각에 맞추는 기준)
+    viewModelScope.launch {
+      videoRecorder.hasStartedWriting.collect { if (it) logEvent("-", "REC_START", 0, "", null, "", "") }
     }
 
     // Mirror the recorder's intent/elapsed into UI state.
@@ -1259,7 +1523,9 @@ class CameraViewModel(
     recorderChannel.close()
     rawFrames.close()
     detector?.close()
+    roiDetector?.close()
     handTracker?.close()
+    frameCsv?.flush()
   }
 
   class Factory(

@@ -6,6 +6,7 @@ import android.graphics.PointF
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -128,6 +129,10 @@ fun DetectionPreview(cameraViewModel: CameraViewModel, modifier: Modifier = Modi
   var threshold by remember { mutableFloatStateOf(cameraViewModel.confidenceThreshold) }
   var swapUV by remember { mutableStateOf(cameraViewModel.swapUV) }
   var handsOn by remember { mutableStateOf(cameraViewModel.handsEnabled) }
+  var v2On by remember { mutableStateOf(cameraViewModel.useV2) }
+  var saveOn by remember { mutableStateOf(cameraViewModel.powerSave) }
+  var zoomOn by remember { mutableStateOf(cameraViewModel.handZoom) }
+  var infoOpen by remember { mutableStateOf(false) }
 
   Box(modifier = modifier) {
     frame?.let { f ->
@@ -176,8 +181,10 @@ fun DetectionPreview(cameraViewModel: CameraViewModel, modifier: Modifier = Modi
                 val mem = s.placedAtMs?.let { " · 기억#${s.key} ${wallClock(it)} 놓음" } ?: ""
                 " · ${stateName(s.state)}$mem"
               } ?: ""
+          // v2: 손에 있음 / 놓여 있음 / 사라짐 확률
+          val pr = f.probs[o.id]?.let { " · 손%.0f 놓임%.0f 사라짐%.0f".format(it[0] * 100, it[1] * 100, it[2] * 100) } ?: ""
           drawContext.canvas.nativeCanvas.drawText(
-              "#${o.id} ${d.label} ${(d.score * 100).toInt()}%$st",
+              "#${o.id} ${d.label} ${(d.score * 100).toInt()}%$st$pr",
               ox + d.box.left * s,
               oy + d.box.bottom * s + 16.dp.toPx(),
               labelPaint,
@@ -222,7 +229,7 @@ fun DetectionPreview(cameraViewModel: CameraViewModel, modifier: Modifier = Modi
         Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 12.dp, bottom = 120.dp),
     )
 
-    // 정보 패널 (상단 바 아래)
+    // 정보 패널 (상단 바 아래). 기본은 접어 두고 처리 속도만 보인다. 누르면 펼침
     Column(
         modifier =
             Modifier.align(Alignment.TopStart)
@@ -230,11 +237,19 @@ fun DetectionPreview(cameraViewModel: CameraViewModel, modifier: Modifier = Modi
                 .padding(start = 12.dp, top = 64.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color.Black.copy(alpha = 0.55f))
+                .clickable { infoOpen = !infoOpen }
                 .padding(10.dp)
-                .width(250.dp),
+                .width(if (infoOpen) 250.dp else 130.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
       val small = 13.sp
+      Text(
+          if (infoOpen) "▴ 접기" else "▾ 정보 · %.1f fps".format(frame?.detectFps ?: 0f),
+          color = Color.White,
+          fontSize = small,
+          fontWeight = FontWeight.Bold,
+      )
+      if (!infoOpen) return@Column
       if (error != null) {
         Text(error!!, color = Color(0xFFFF5252), fontSize = small)
       }
@@ -249,14 +264,17 @@ fun DetectionPreview(cameraViewModel: CameraViewModel, modifier: Modifier = Modi
             fontSize = small,
         )
         Text(
-            "프레임당 %.0f ms = 변환 %.0f + YOLO 전처리 %.0f + 추론 %.0f + 손 %.0f"
-                .format(
-                    f.totalMs,
-                    f.convertMs,
-                    f.result.preMs,
-                    f.result.inferenceMs,
-                    f.hands?.inferenceMs ?: 0f,
-                ),
+            (if (f.yoloSkipped) "절전 프레임 (YOLO 쉼) · 손 %.0f ms".format(f.hands?.inferenceMs ?: 0f)
+            else
+                "프레임당 %.0f ms · 변환 %.0f · 동시 실행 [YOLO %.0f+%.0f ∥ 손 %.0f ∥ 손 주변 확대 %.0f]"
+                    .format(
+                        f.totalMs,
+                        f.convertMs,
+                        f.result.preMs,
+                        f.result.inferenceMs,
+                        f.hands?.inferenceMs ?: 0f,
+                        f.roiMs,
+                    )),
             color = Color.White,
             fontSize = small,
         )
@@ -301,6 +319,36 @@ fun DetectionPreview(cameraViewModel: CameraViewModel, modifier: Modifier = Modi
             onCheckedChange = {
               handsOn = it
               cameraViewModel.handsEnabled = it
+            },
+        )
+      }
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(if (v2On) "판단 v2 (확률)" else "판단 v1 (규칙)", color = Color.White, fontSize = small, modifier = Modifier.weight(1f))
+        Switch(
+            checked = v2On,
+            onCheckedChange = {
+              v2On = it
+              cameraViewModel.useV2 = it
+            },
+        )
+      }
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("손 주변 확대 탐지 (느려짐)", color = Color.White, fontSize = small, modifier = Modifier.weight(1f))
+        Switch(
+            checked = zoomOn,
+            onCheckedChange = {
+              zoomOn = it
+              cameraViewModel.handZoom = it
+            },
+        )
+      }
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("절전 (손 없으면 YOLO 1/3)", color = Color.White, fontSize = small, modifier = Modifier.weight(1f))
+        Switch(
+            checked = saveOn,
+            onCheckedChange = {
+              saveOn = it
+              cameraViewModel.powerSave = it
             },
         )
       }
